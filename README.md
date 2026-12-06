@@ -55,3 +55,22 @@ Rekomandohet të krijosh një repository **PRIVAT** veçmas për librat e tu (p.
 - `library/index.json` — Katalogu i librave, kopertinat e vogla, faqja ku ke mbetur dhe faqerojtësit.
 - `library/texts/<id>.json` — Teksti i nxjerrë faqe-për-faqe (disa KB), që telefoni Android të mund të kërkojë menjëherë në **të gjithë librat** pa shkarkuar qindra MB PDF.
 - `library/pdfs/<id>.pdf` — Skedari PDF (shkarkohet në telefon vetëm kur hap atë libër dhe ruhet në cache offline).
+
+## Shënimet dhe redaktimi PDF (v45)
+
+Shënimet ruhen fillimisht në pajisje. Formulari mbyllet vetëm pasi ruajtja lokale të ketë përfunduar; nëse ruajtja dështon, teksti mbetet në formular për ta riprovuar. Te **Shënimet → Lista → Ndrysho** mund të përditësosh drejtpërdrejt një shënim.
+
+Statusi te Shënimet tregon nëse ndryshimet janë lokale, në pritje apo të sinkronizuara. Me sinkronizimin automatik aktiv, dështimet riprovohen dhe ndryshimet e mbetura dërgohen pas rihapjes. Butoni **Sinkronizo tani** punon edhe kur sinkronizimi automatik është çaktivizuar. Ndryshimet bashkohen për secilin shënim; fshirjet ruhen në katalog që një pajisje me të dhëna të vjetra të mos i rikthejë.
+
+Përzgjedhja ruan hapësirat mes fjalëve dhe pjesët me ngjyra ose komente të ndryshme mbeten të ndara. Në redaktimin PDF, **Origjinali (Auto)** ruan fontin e secilës pjesë, përfshirë bold/italic. Nëse fonti origjinal nuk mund të përdoret ose nuk përmban shkronjat e nevojshme, ndryshimi nuk ruhet me një font tjetër pa zgjedhjen tënde: përdor **+ Font** për të instaluar fontin origjinal `.ttf/.otf`, ose zgjidh vetë një font tjetër.
+
+Kur thekson më vonë vazhdimin ose një pjesë që mbivendoset me të njëjtën fjali, ajo bashkohet me theksimin kryesor dhe ruan komentin ekzistues. Përzgjedhja e një fjale brenda fjalisë së theksuar nuk krijon kopje. Bashkimi ndjek rendin e tekstit, edhe kur fillimin e zgjedh më vonë; nuk shton fjalë që i ke kapërcyer ose fjali të tjera të përfunduara.
+
+Për sinkronizimin e ri, përditëso aplikacionin në të dyja pajisjet. Ndryshimi i skedarëve lokalë nuk përditëson vetvetiu një APK të instaluar ose faqen e publikuar; ato duhen rindërtuar/publikuar.
+
+## Kontrollet e zhvillimit
+
+- `npm test` — provat për ruajtjen logjike, bashkimin e shënimeve, fshirjet, konfliktet dhe kufijtë e fjalëve.
+- `npm install`, pastaj `npm run test:browser` — kërkon Node.js 22+ dhe Google Chrome. Provon aplikacionin me PDF të krijuar për testim, ruajtjen/rihapjen, dështimin e ruajtjes, redaktimin pa kopje, eksportin PDF, fontet origjinale pas ruajtjes, pamjen mobile dhe rihapjen plotësisht offline. GitHub simulohet lokalisht për dy pajisje dhe lidhjet e jashtme bllokohen.
+
+Pamjet dhe PDF-të e provës ruhen te `tests/artifacts/` dhe nuk publikohen me aplikacionin.

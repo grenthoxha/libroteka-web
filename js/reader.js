@@ -17,7 +17,7 @@ import {
   renderPageThumbnail,
   computePdfHighlightRects,
   renderPdfTextLayer,
-} from './pdf-engine.js?v=30';
+} from './pdf-engine.js?v=44';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -37,8 +37,9 @@ import {
   appendNotesSummaryToBookPdf,
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
-} from './reader-extras.js?v=43';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=41';
+} from './reader-extras.js?v=45';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=44';
+import { mergeMarkerFragments } from './pdf-text-utils.js';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
 const PDF_THEME_LABELS = { normal: '☀ Dritë', sepia: '◐ Sepia', dark: '🌙 Natë' };
@@ -682,7 +683,8 @@ export class BookReader {
         return;
       }
       const selection = window.getSelection();
-      const text = selection?.toString()?.replace(/\s+/g, ' ').trim() || '';
+      if (!this.el.noteModal.hidden) return;
+      const text = cleanContinuousQuoteText(selection?.toString() || '');
       const activeContainer = this.mode === 'pdf' ? this.el.pdfTextLayer : this.el.textContent;
       if (text.length < 2 || !selection?.anchorNode || !activeContainer?.contains(selection.anchorNode)) {
         if (!this.editingHighlightId) this.hideSelectionBar();
@@ -699,7 +701,7 @@ export class BookReader {
     this.el.pdfTextLayer.addEventListener('mouseup', () => setTimeout(handleTextSelection, 20));
     this.el.pdfTextLayer.addEventListener('touchend', () => setTimeout(handleTextSelection, 90));
     document.addEventListener('selectionchange', () => {
-      if (this.el.overlay.hidden || this.pdfDirectEditor?.active || this.highlightPenActive) return;
+      if (this.el.overlay.hidden || !this.el.noteModal.hidden || this.pdfDirectEditor?.active || this.highlightPenActive) return;
       clearTimeout(this.selChangeTimer);
       this.selChangeTimer = setTimeout(() => {
         const sel = window.getSelection()?.toString()?.trim() || '';
@@ -1513,7 +1515,9 @@ export class BookReader {
     ];
 
     const words = [];
-    for (const item of this.lastTextContent.items || []) {
+    const textItems = this.lastTextContent.items || [];
+    for (let itemIndex = 0; itemIndex < textItems.length; itemIndex++) {
+      const item = textItems[itemIndex];
       const str = item.str;
       if (typeof str !== 'string' || !str.trim()) continue;
       const tx = multiply(vt, item.transform);
@@ -1542,6 +1546,9 @@ export class BookReader {
         if (left + wordW < 0 || left > maxW || top + itemH < 0 || top > maxH) continue;
         words.push({
           text: wText,
+          itemIndex,
+          spaceBefore: m.index > 0 && /\s/.test(str[m.index - 1]),
+          spaceAfter: /\s/.test(str[m.index + wText.length] || '') || Boolean(item.hasEOL),
           left,
           top,
           width: wordW,
@@ -1559,25 +1566,7 @@ export class BookReader {
       return a.left - b.left;
     });
 
-    const mergedWords = [];
-    for (const w of words) {
-      const prev = mergedWords[mergedWords.length - 1];
-      const sameLine = prev && Math.abs(prev.cy - w.cy) <= Math.min(prev.height, w.height) * 0.45;
-      const gap = prev ? w.left - (prev.left + prev.width) : Infinity;
-      if (sameLine && gap >= -4 && gap < Math.min(prev.height, w.height) * 0.16) {
-        prev.text += w.text;
-        const right = Math.max(prev.left + prev.width, w.left + w.width);
-        const bot = Math.max(prev.top + prev.height, w.top + w.height);
-        prev.top = Math.min(prev.top, w.top);
-        prev.width = right - prev.left;
-        prev.height = bot - prev.top;
-        prev.cx = prev.left + prev.width / 2;
-        prev.cy = prev.top + prev.height / 2;
-      } else {
-        mergedWords.push(w);
-      }
-    }
-    this.markerWordBoxes = mergedWords;
+    this.markerWordBoxes = mergeMarkerFragments(words);
   }
 
   captureSelectionRectsFrac(selection) {
@@ -2353,12 +2342,15 @@ export class BookReader {
   }
 
   // --- Notes & Colored Highlights ---
-  openNoteModal(prefillQuote = '', existingHighlightId = null) {
+  openNoteModal(prefillQuote = '', existingHighlightId = null, group = null) {
     if (!this.book) return;
     this.editingHighlightId = existingHighlightId;
-    const existing = existingHighlightId
+    this.noteDraftRects = prefillQuote ? this.selectedRectsCache?.map((r) => ({ ...r })) : null;
+    this.editingHighlightIds = group?.mergedIds || (existingHighlightId ? [existingHighlightId] : []);
+    const existing = group || (existingHighlightId
       ? (this.book.highlights || []).find((h) => h.id === existingHighlightId)
-      : null;
+      : null);
+    if (existing?.rectsFrac) this.noteDraftRects = existing.rectsFrac.map((r) => ({ ...r }));
 
     this.el.noteModalMeta.textContent = `${this.book.title} • Faqja ${existing?.page || this.currentPage}`;
     this.el.noteQuoteInput.value = (existing?.quote || prefillQuote || '').trim();
@@ -2383,27 +2375,39 @@ export class BookReader {
 
   async handleSaveNoteSubmit(e) {
     e.preventDefault();
+    if (this.savingNote) return;
     const quote = this.el.noteQuoteInput.value.trim();
     const note = this.el.noteCommentInput.value.trim();
     if (!quote && !note) return;
-    this.el.noteModal.hidden = true;
-
-    if (this.editingHighlightId && this.book) {
-      const targetId = this.editingHighlightId;
+    this.savingNote = true;
+    const button = this.el.noteForm.querySelector('[type="submit"]');
+    if (button) button.disabled = true;
+    try {
+      if (this.editingHighlightId && this.book) {
+        const targetId = this.editingHighlightId;
+        const groupIds = new Set(this.editingHighlightIds || [targetId]);
+        const next = (this.book.highlights || [])
+          .filter((h) => h.id === targetId || !groupIds.has(h.id))
+          .map((h) => h.id === targetId
+            ? { ...h, quote, note, color: this.activeNoteColor, rectsFrac: this.noteDraftRects || h.rectsFrac }
+            : h);
+        await this.callbacks.onHighlightsChange(this.book.id, next);
+        this.renderNotesDrawer();
+        if (this.mode === 'text') this.renderTextMode();
+        else this.drawPdfHighlights();
+        this.callbacks.notify('Shënimi u përditësua!', 'success');
+      } else {
+        await this.saveHighlightDirect(quote, note, this.activeNoteColor, this.noteDraftRects);
+        this.callbacks.notify('Shënimi u ruajt në këtë pajisje.', 'success');
+      }
       this.editingHighlightId = null;
-      const next = (this.book.highlights || []).map((h) =>
-        h.id === targetId ? { ...h, quote, note, color: this.activeNoteColor } : h
-      );
-      this.book.highlights = next;
-      await this.callbacks.onHighlightsChange(this.book.id, next);
-      this.renderNotesDrawer();
-      if (this.mode === 'text') this.renderTextMode();
-      else this.drawPdfHighlights();
-      this.callbacks.notify('Shënimi u përditësua!', 'success');
-      return;
+      this.el.noteModal.hidden = true;
+    } catch (err) {
+      this.callbacks.notify(`Shënimi nuk u ruajt. Teksti yt mbeti këtu: ${err.message}`, 'error');
+    } finally {
+      this.savingNote = false;
+      if (button) button.disabled = false;
     }
-
-    await this.saveHighlightDirect(quote, note, this.activeNoteColor, this.selectedRectsCache);
   }
 
   findOverlappingHighlight(page, quote, rectsFrac = null) {
@@ -2527,7 +2531,6 @@ export class BookReader {
       this.callbacks.notify('Nuk ka veprim tjetër për t\'u kthyer mbrapa.', 'info');
       return;
     }
-    this.book.highlights = snap.highlights;
     await this.callbacks.onHighlightsChange(this.book.id, snap.highlights);
     this.hideSelectionBar();
     this.renderNotesDrawer();
@@ -2598,7 +2601,6 @@ export class BookReader {
 
     this.pushHighlightUndoSnapshot();
     const next = (this.book.highlights || []).filter((h) => !toRemove.has(h.id));
-    this.book.highlights = next;
     await this.callbacks.onHighlightsChange(this.book.id, next);
     this.hideSelectionBar();
     this.renderNotesDrawer();
@@ -2622,7 +2624,7 @@ export class BookReader {
     // Prevent stacking exact duplicate highlights of the SAME color (while allowing extending/merging!)
     if (cleanQuote || (Array.isArray(rectsFrac) && rectsFrac.length)) {
       const hit = this.findOverlappingHighlight(this.currentPage, cleanQuote, rectsFrac);
-      if (hit?.highlight) {
+      if (hit?.highlight && !(cleanNote && hit.highlight.note?.trim() && cleanNote !== hit.highlight.note.trim())) {
         const existing = hit.highlight;
         const existColor = String(existing.color || 'yellow').trim().toLowerCase();
 
@@ -2637,7 +2639,6 @@ export class BookReader {
               const next = (this.book.highlights || []).map((h) =>
                 h.id === existing.id ? { ...h, note: cleanNote } : h
               );
-              this.book.highlights = next;
               await this.callbacks.onHighlightsChange(this.book.id, next);
               this.renderNotesDrawer();
               return { ...existing, note: cleanNote };
@@ -2653,7 +2654,6 @@ export class BookReader {
               ? { ...h, color, note: cleanNote || h.note }
               : h
           );
-          this.book.highlights = next;
           await this.callbacks.onHighlightsChange(this.book.id, next);
           this.renderNotesDrawer();
           if (this.mode === 'text') this.renderTextMode();
@@ -2707,7 +2707,6 @@ export class BookReader {
           this.pushHighlightUndoSnapshot();
           const remaining = (this.book.highlights || []).filter((h) => !absorbedIds.has(h.id));
           const next = [unifiedItem, ...remaining];
-          this.book.highlights = next;
           await this.callbacks.onHighlightsChange(this.book.id, next);
           this.renderNotesDrawer();
           if (this.mode === 'text') this.renderTextMode();
@@ -2719,7 +2718,6 @@ export class BookReader {
 
     this.pushHighlightUndoSnapshot();
     const next = [candidate, ...(this.book.highlights || [])];
-    this.book.highlights = next;
     await this.callbacks.onHighlightsChange(this.book.id, next);
     this.renderNotesDrawer();
     if (this.mode === 'text') this.renderTextMode();
@@ -2731,7 +2729,6 @@ export class BookReader {
     if (!this.book) return;
     this.pushHighlightUndoSnapshot();
     const next = (this.book.highlights || []).map((h) => (h.id === id ? { ...h, color } : h));
-    this.book.highlights = next;
     await this.callbacks.onHighlightsChange(this.book.id, next);
     this.renderNotesDrawer();
     if (this.mode === 'text') this.renderTextMode();
@@ -2748,7 +2745,6 @@ export class BookReader {
     if (!idSet.size) return;
     this.pushHighlightUndoSnapshot();
     const next = (this.book.highlights || []).filter((h) => !idSet.has(h.id));
-    this.book.highlights = next;
     await this.callbacks.onHighlightsChange(this.book.id, next);
     this.renderNotesDrawer();
     if (this.mode === 'text') this.renderTextMode();
@@ -3856,6 +3852,7 @@ export class BookReader {
   }
 
   closeNotesPreviewModal() {
+    this._notesPreviewRenderToken = (this._notesPreviewRenderToken || 0) + 1;
     if (this.el.notesPreviewModal) this.el.notesPreviewModal.hidden = true;
     if (this._notesPreviewPdfDoc) {
       try {
@@ -3888,6 +3885,7 @@ export class BookReader {
   async renderNotesPreviewPdf() {
     const stage = this.el.notesPreviewPdfStage;
     if (!stage || !this.book) return;
+    const renderToken = (this._notesPreviewRenderToken = (this._notesPreviewRenderToken || 0) + 1);
 
     const notes = this.book.highlights || [];
     if (!notes.length) {
@@ -3898,7 +3896,6 @@ export class BookReader {
     }
 
     stage.innerHTML = '<div class="notes-preview-empty">Duke përgatitur pamjen e faqes së librit...</div>';
-    const renderToken = (this._notesPreviewRenderToken = (this._notesPreviewRenderToken || 0) + 1);
 
     try {
       const { bytes, pageCount } = await buildBookSummaryPdfBytes(
@@ -3972,6 +3969,7 @@ export class BookReader {
       stage.appendChild(frag);
       this._notesPreviewDirtyPdf = false;
     } catch (err) {
+      if (renderToken !== this._notesPreviewRenderToken || this.el.notesPreviewModal?.hidden) return;
       console.error('Notes PDF preview render failed:', err);
       stage.innerHTML = `<div class="notes-preview-empty">Nuk u hap pamja e shënimeve: ${escapeHtml(err.message)}</div>`;
     }
@@ -4007,6 +4005,7 @@ export class BookReader {
           <span>— fq. ${h.page || 1}</span>
           <div class="notes-preview-list-actions">
             <button type="button" class="btn btn-ghost btn-sm" data-act="jump">Shko te faqja</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-act="edit">Ndrysho</button>
             <button type="button" class="btn btn-ghost btn-sm" data-act="del" title="Fshi">&times;</button>
           </div>
         </div>
@@ -4016,6 +4015,10 @@ export class BookReader {
       card.querySelector('[data-act="jump"]').addEventListener('click', () => {
         this.closeNotesPreviewModal();
         this.goToPage(h.page || 1);
+      });
+      card.querySelector('[data-act="edit"]').addEventListener('click', () => {
+        this.closeNotesPreviewModal();
+        this.openNoteModal('', h.id, h);
       });
       card.querySelector('[data-act="del"]').addEventListener('click', async () => {
         await this.deleteHighlightsByIds(h.mergedIds?.length ? h.mergedIds : [h.id]);
@@ -4119,6 +4122,13 @@ export class BookReader {
 
     const frag = document.createDocumentFragment();
 
+    const status = document.createElement('p');
+    status.className = 'muted-sm';
+    status.setAttribute('data-notes-sync-status', '');
+    status.setAttribute('role', 'status');
+    status.textContent = this.callbacks.getNotesSyncStatus?.() || '';
+    frag.appendChild(status);
+
     const topBar = document.createElement('div');
     topBar.className = 'notes-drawer-actions';
     topBar.innerHTML = `
@@ -4154,12 +4164,19 @@ export class BookReader {
         card.innerHTML = `
           <div class="drawer-item-top">
             <span>${swatchHtml}Faqja ${h.page || 1}</span>
-            <button type="button" class="reader-tab-close" title="Fshi">&times;</button>
+            <div>
+              <button type="button" class="btn-reader-sm" data-act="edit-note">Ndrysho</button>
+              <button type="button" class="reader-tab-close" title="Fshi">&times;</button>
+            </div>
           </div>
           ${h.quote ? `<div class="drawer-item-snippet"><em>"${escapeHtml(h.quote)}"</em></div>` : ''}
           ${h.note ? `<div class="drawer-item-snippet" style="color:var(--text);">${escapeHtml(h.note)}</div>` : ''}
         `;
         card.addEventListener('click', (e) => {
+          if (e.target.closest('[data-act="edit-note"]')) {
+            this.openNoteModal('', h.id, h);
+            return;
+          }
           if (e.target.classList.contains('reader-tab-close')) {
             this.deleteHighlightsByIds(h.mergedIds?.length ? h.mergedIds : [h.id]);
             return;

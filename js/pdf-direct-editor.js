@@ -20,7 +20,8 @@
  */
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
-import { storage } from './storage.js?v=23';
+import { storage } from './storage.js?v=44';
+import { fragmentSeparator } from './pdf-text-utils.js';
 
 const BUILTIN_FONTS = {
   sans: {
@@ -493,6 +494,7 @@ function parseFontNameToSourceSpec(cleanBase) {
 
   return {
     slug,
+    isSubstitute: slug.replace(/-/g, '') !== compactKey,
     weight,
     style: isItalic ? 'italic' : 'normal',
     displayName: family.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[-_]+/g, ' ').trim(),
@@ -1248,8 +1250,7 @@ function buildEditableLines(textContent, viewport, cropTransform, pdfPageObj = n
 
     if (sameBaseline && reasonableGap) {
       const gap = left - (prev.left + prev.width);
-      const sep =
-        gap > fontH * 0.16 && !prev.text.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '';
+      const sep = fragmentSeparator(prev.text, item.str, gap, fontH);
       prev.text += sep + item.str;
       prev.itemRuns.push({
         text: sep + item.str,
@@ -1454,10 +1455,12 @@ function mergeAdjacentRuns(runs) {
       Math.abs((prev.fontSize || 14) - (r.fontSize || 14)) < 0.05 &&
       (prev.colorHex || '#141414').toLowerCase() === (r.colorHex || '#141414').toLowerCase() &&
       (prev.fontKey || 'auto') === (r.fontKey || 'auto')
+      && (prev.originalFontName || '') === (r.originalFontName || '')
     ) {
       prev.text += r.text;
     } else {
       out.push({
+        ...r,
         text: r.text,
         fontSize: r.fontSize,
         colorHex: r.colorHex,
@@ -1605,18 +1608,23 @@ function extractRunsFromContainer(containerEl, stopEl, baseRun) {
     let fontSize = baseRun.fontSize;
     let colorHex = baseRun.colorHex;
     let fontKey = baseRun.fontKey;
+    let originalFontName = baseRun.originalFontName || '';
+    const found = new Set();
 
     while (el && el !== stopEl) {
-      if (el.dataset?.pdfSize) {
+      if (el.dataset?.pdfSize && !found.has('size')) {
         const parsed = parseFloat(el.dataset.pdfSize);
-        if (Number.isFinite(parsed) && parsed >= 4) fontSize = parsed;
+        if (Number.isFinite(parsed) && parsed >= 4) { fontSize = parsed; found.add('size'); }
       }
-      if (el.dataset?.pdfColor) colorHex = el.dataset.pdfColor;
-      if (el.dataset?.pdfFont) fontKey = el.dataset.pdfFont;
+      if (el.dataset?.pdfColor && !found.has('color')) { colorHex = el.dataset.pdfColor; found.add('color'); }
+      if (el.dataset?.pdfFont && !found.has('font')) { fontKey = el.dataset.pdfFont; found.add('font'); }
+      if (el.dataset?.pdfOriginalFont && !found.has('original')) {
+        originalFontName = el.dataset.pdfOriginalFont; found.add('original');
+      }
       el = el.parentElement;
     }
 
-    rawRuns.push({ text: cleanText, fontSize, colorHex, fontKey });
+    rawRuns.push({ text: cleanText, fontSize, colorHex, fontKey, originalFontName });
   }
   return mergeAdjacentRuns(rawRuns);
 }
@@ -1666,7 +1674,8 @@ function linesRunsEqual(a, b) {
         la[j].text !== lb[j].text ||
         Math.abs((la[j].fontSize || 14) - (lb[j].fontSize || 14)) >= 0.05 ||
         (la[j].colorHex || '').toLowerCase() !== (lb[j].colorHex || '').toLowerCase() ||
-        (la[j].fontKey || 'auto') !== (lb[j].fontKey || 'auto')
+        (la[j].fontKey || 'auto') !== (lb[j].fontKey || 'auto') ||
+        (la[j].originalFontName || '') !== (lb[j].originalFontName || '')
       ) {
         return false;
       }
@@ -1851,6 +1860,7 @@ export class PdfDirectEditor {
       fontSize: state?.pdfFontSize || this.selectedFontSize || 14,
       colorHex: state?.inkHex || '#141414',
       fontKey: state?.fontKey || 'auto',
+      originalFontName: state?.pdfJsFontName || '',
     };
   }
 
@@ -1936,10 +1946,12 @@ export class PdfDirectEditor {
       } else {
         for (const run of lineRuns) {
           const span = document.createElement('span');
-          const st = this.getFontVisualStyle(run.fontKey || 'auto', state);
+          const fontContext = state.fontContexts?.[run.originalFontName] || state;
+          const st = this.getFontVisualStyle(run.fontKey || 'auto', fontContext);
           span.dataset.pdfSize = String(run.fontSize);
           span.dataset.pdfColor = run.colorHex;
           span.dataset.pdfFont = run.fontKey || 'auto';
+          span.dataset.pdfOriginalFont = run.originalFontName || '';
           span.style.fontFamily = st.cssFamily;
           span.style.fontWeight = st.cssWeight;
           span.style.fontStyle = st.cssStyle;
@@ -2401,6 +2413,7 @@ export class PdfDirectEditor {
               fontSize: ir.pdfFontSize,
               colorHex: '#141414',
               fontKey: 'auto',
+              originalFontName: ir.pdfJsFontName || ln.pdfJsFontName || '',
             })
           )
         )
@@ -2458,6 +2471,9 @@ export class PdfDirectEditor {
         originalFontSize: blk.pdfFontSize,
         fontProfile: blk.fontProfile,
         pdfJsFontName: blk.pdfJsFontName,
+        fontContexts: Object.fromEntries(blk.lines.flatMap((line) => (line.itemRuns || []).map((run) => [
+          run.pdfJsFontName, { ...run, originalFontSize: run.pdfFontSize, originalText: run.text },
+        ]))),
         detectedFontKey: blk.fontKey,
         fontKey: 'auto',
         horizScale: blk.horizScale || 1,
@@ -2492,22 +2508,28 @@ export class PdfDirectEditor {
    */
   warmUpAutoMatchedPageFonts() {
     const refreshBlockFontDom = (blk) => {
+      blk = blk.ownerBlock || blk;
       if (!blk?.editorEl || !this.active) return;
       const st = this.getFontVisualStyle(blk.fontKey || 'auto', blk);
       blk.editorEl.style.fontFamily = st.cssFamily;
       blk.editorEl.style.fontWeight = st.cssWeight;
       blk.editorEl.style.fontStyle = st.cssStyle;
       for (const span of blk.editorEl.querySelectorAll('span[data-pdf-font="auto"]')) {
-        span.style.fontFamily = st.cssFamily;
-        span.style.fontWeight = st.cssWeight;
-        span.style.fontStyle = st.cssStyle;
+        const runCtx = blk.fontContexts?.[span.dataset.pdfOriginalFont] || blk;
+        const runStyle = this.getFontVisualStyle('auto', runCtx);
+        span.style.fontFamily = runStyle.cssFamily;
+        span.style.fontWeight = runStyle.cssWeight;
+        span.style.fontStyle = runStyle.cssStyle;
       }
     };
 
     // Layer A: Extract the book's OWN embedded fonts + true /FontDescriptor /Flags from the current PDF page
     const ctx = this.callbacks.getCurrentContext();
     const targetPageNum = ctx?.pageNum || 1;
-    const blocksSnapshot = [...this.pageBlocks];
+    const blocksSnapshot = this.pageBlocks.flatMap((blk) => [blk, ...Object.values(blk.fontContexts || {}).map((fontCtx) => {
+      fontCtx.ownerBlock = blk;
+      return fontCtx;
+    })]);
     (async () => {
       try {
         const [{ PDFLib, fontkit }, rawBuf] = await Promise.all([
@@ -2551,13 +2573,13 @@ export class PdfDirectEditor {
                     f.normKey.length >= 5 &&
                     (f.normKey.includes(targetNorm) || targetNorm.includes(f.normKey)))
               )) ||
-            pageFonts.find(
+            (!targetNorm && pageFonts.find(
               (f) =>
                 f.isMono === Boolean(prof.isMono) &&
                 f.isSerif === Boolean(prof.isSerif) &&
                 f.isBold === Boolean(prof.isBold) &&
                 f.isItalic === Boolean(prof.isItalic)
-            ) ||
+            )) ||
             null;
           if (!matched) continue;
 
@@ -2591,7 +2613,7 @@ export class PdfDirectEditor {
     const seen = new Map();
     for (const blk of blocksSnapshot) {
       const spec = blk.fontProfile?.sourceSpec;
-      if (!spec?.slug) continue;
+      if (!spec?.slug || spec.isSubstitute) continue;
       const key = `${spec.slug}:${spec.weight}:${spec.style}`;
       if (!seen.has(key)) seen.set(key, { spec, blocks: [] });
       seen.get(key).blocks.push(blk);
@@ -3095,13 +3117,13 @@ export class PdfDirectEditor {
               f.normKey.length >= 5 &&
               (f.normKey.includes(targetNorm) || targetNorm.includes(f.normKey)))
         )) ||
-      pageFonts.find(
+      (!targetNorm && pageFonts.find(
         (f) =>
           f.isMono === Boolean(profile.isMono) &&
           f.isSerif === Boolean(profile.isSerif) &&
           f.isBold === Boolean(profile.isBold) &&
           f.isItalic === Boolean(profile.isItalic)
-      ) ||
+      )) ||
       null;
 
     // Enrich profile with TRUE PDF /FontDescriptor /Flags (Bit 2=Serif, Bit 7=Italic, FontWeight>=600=Bold)!
@@ -3127,7 +3149,7 @@ export class PdfDirectEditor {
         if (fontSupportsAllGlyphs(fontCache[cacheKey], textToDraw)) {
           return {
             font: fontCache[cacheKey],
-            calibratedSize: calibrateFontSizeToOriginal(fontCache[cacheKey], patch, patch.pdfFontSize),
+            calibratedSize: patch.pdfFontSize,
           };
         }
       } catch {
@@ -3135,9 +3157,21 @@ export class PdfDirectEditor {
       }
     }
 
-    // Priority 2: Auto-fetched EXACT matching .ttf from Fontsource/jsDelivr (cached permanently offline in IndexedDB!)
+    // Standard PDF fonts must be reused before any web-font aliases (Times -> Tinos, etc.).
+    const originalStandard = Object.values(PDFLib.StandardFonts).find((name) =>
+      String(name).toLowerCase().replace(/[^a-z0-9]/g, '') === targetNorm
+    );
+    if (originalStandard) {
+      const key = `original-standard-${originalStandard}`;
+      if (!fontCache[key]) fontCache[key] = await pdfLibDoc.embedFont(originalStandard);
+      if (fontSupportsAllGlyphs(fontCache[key], textToDraw)) {
+        return { font: fontCache[key], calibratedSize: patch.pdfFontSize };
+      }
+    }
+
+    // Only a matching family can be used automatically; lookalike fonts are user choices.
     const sourceSpec = enrichedProfile.sourceSpec || parseFontNameToSourceSpec(enrichedProfile.cleanName);
-    if (sourceSpec?.slug) {
+    if (sourceSpec?.slug && !sourceSpec.isSubstitute) {
       for (const subset of ['latin', 'latin-ext']) {
         const rec = await fetchAutoMatchedFontBytes(sourceSpec, subset);
         if (!rec?.bytes) continue;
@@ -3158,7 +3192,11 @@ export class PdfDirectEditor {
       }
     }
 
-    // Priority 3: Exact matching PDF StandardFont (TimesRoman / Helvetica / Courier + Bold/Italic)
+    if (requestedKey === 'auto') {
+      throw new Error(`Fonti origjinal “${profile.cleanName || 'i panjohur'}” nuk mund të përdoret për këtë tekst. Instalo fontin origjinal me “+ Font” ose zgjidh një font tjetër për pjesën e ndryshuar.`);
+    }
+
+    // Explicitly selected fallback fonts may use the nearest standard variant.
     // using the TRUE Serif/Bold/Italic flags from commonObjs + /FontDescriptor /Flags!
     const stdName = mapProfileToStandardFontName(enrichedProfile, enrichedProfile.cleanName);
     const stdCacheKey = `std-${stdName}`;
@@ -3369,18 +3407,19 @@ export class PdfDirectEditor {
             const runSize = Math.max(5, Math.min(72, Number(run.fontSize) || blk.pdfFontSize || 14));
             const runFontKey = run.fontKey || 'auto';
             const runInkHex = run.colorHex || blk.originalInkHex || '#141414';
+            const originalRun = blk.fontContexts?.[run.originalFontName];
 
             const runPatchCtx = {
               fontKey: runFontKey,
               pdfFontSize: runSize,
-              originalFontSize: matchedOrig ? matchedOrig.pdfFontSize : blk.originalFontSize,
-              originalText: matchedOrig ? matchedOrig.text : baseOrigLine?.text || '',
-              originalWidthPdf: matchedOrig ? matchedOrig.originalWidthPdf : 0,
+              originalFontSize: originalRun?.pdfFontSize || (matchedOrig ? matchedOrig.pdfFontSize : blk.originalFontSize),
+              originalText: originalRun?.originalText || (matchedOrig ? matchedOrig.text : baseOrigLine?.text || ''),
+              originalWidthPdf: originalRun?.originalWidthPdf || (matchedOrig ? matchedOrig.originalWidthPdf : 0),
               visualAscentPdf: paraIdx === 0 ? blk.visualAscentPdf : 0,
               horizScale: matchedOrig ? matchedOrig.horizScale : blk.horizScale,
               hasMixedOrigSizes: matchedOrig ? (matchedOrig.itemRuns?.length || 0) > 1 : false,
-              pdfJsFontName: matchedOrig ? matchedOrig.pdfJsFontName : blk.pdfJsFontName,
-              fontProfile: matchedOrig ? matchedOrig.fontProfile : blk.fontProfile,
+              pdfJsFontName: run.originalFontName || (matchedOrig ? matchedOrig.pdfJsFontName : blk.pdfJsFontName),
+              fontProfile: originalRun?.fontProfile || (matchedOrig ? matchedOrig.fontProfile : blk.fontProfile),
               detectedFontKey: matchedOrig ? matchedOrig.fontKey : blk.detectedFontKey,
             };
 
@@ -3525,9 +3564,8 @@ export class PdfDirectEditor {
       }
 
       const modifiedBytes = await pdfLibDoc.save();
-      this.close();
-
       await this.callbacks.onApplyModifiedPdf(modifiedBytes.buffer, ctx.pageNum, appliedPatchesForIndex);
+      this.close();
       this.callbacks.notify(
         `U ruajtën ${totalChanges} ndryshim${totalChanges === 1 ? '' : 'e'} direkt brenda skedarit PDF!`,
         'success'

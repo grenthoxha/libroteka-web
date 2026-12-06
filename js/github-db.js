@@ -8,6 +8,8 @@
  * Uses GitHub Git Data API for atomic multi-file commits and large binary downloads (>1MB).
  */
 
+import { catalogBook, mergeBookRecords } from './notes-sync.js';
+
 const API_BASE = 'https://api.github.com';
 const INDEX_PATH = 'library/index.json';
 const MAX_SAFE_PDF_BYTES = 70 * 1024 * 1024; // ~70MB safe ceiling under GitHub's 100MB limit
@@ -47,7 +49,26 @@ export class GitHubDatabase {
     this.repo = (config.repo || '').trim();
     this.branch = (config.branch || 'main').trim() || 'main';
     this.token = (config.token || '').trim();
+    this.writeQueue = Promise.resolve();
   }
+
+  queueWrite(operation) {
+    const result = this.writeQueue.then(async () => {
+      for (let attempt = 0; ; attempt++) {
+        try { return await operation(); }
+        catch (err) {
+          if (!err.catalogConflict || attempt >= 2) throw err;
+        }
+      }
+    });
+    this.writeQueue = result.catch(() => {});
+    return result;
+  }
+
+  uploadBook(...args) { return this.queueWrite(() => this.uploadBookNow(...args)); }
+  saveIndexCatalog(...args) { return this.queueWrite(() => this.saveIndexCatalogNow(...args)); }
+  saveBookTextOnly(...args) { return this.queueWrite(() => this.saveBookTextOnlyNow(...args)); }
+  deleteBook(...args) { return this.queueWrite(() => this.deleteBookNow(...args)); }
 
   isConfigured() {
     return Boolean(this.owner && this.repo && this.token);
@@ -64,10 +85,19 @@ export class GitHubDatabase {
 
   async apiFetch(path, options = {}) {
     const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
-    const res = await fetch(url, {
-      ...options,
-      headers: this.headers(options.headers || {}),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    let res;
+    try {
+      res = await fetch(url, {
+        ...options,
+        cache: 'no-store',
+        signal: options.signal || controller.signal,
+        headers: this.headers(options.headers || {}),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (!res.ok) {
       let msg = `GitHub API gabim (${res.status})`;
@@ -245,8 +275,8 @@ export class GitHubDatabase {
    * Commit multiple file additions/updates/deletions atomically in ONE Git commit.
    * files: Array<{ path: string, base64?: string, delete?: boolean }>
    */
-  async commitFilesAtomically(files, commitMessage) {
-    const latestCommitSha = await this.ensureBranchInitialized();
+  async commitFilesAtomically(files, commitMessage, expectedCommitSha = null) {
+    const latestCommitSha = expectedCommitSha || await this.ensureBranchInitialized();
 
     // 1. Get base tree SHA from latest commit
     const commitRes = await this.apiFetch(
@@ -300,17 +330,22 @@ export class GitHubDatabase {
     const newCommit = await newCommitRes.json();
 
     // 5. Fast-forward branch ref
-    await this.apiFetch(
-      `/repos/${this.owner}/${this.repo}/git/refs/heads/${encodeURIComponent(this.branch)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sha: newCommit.sha,
-          force: false,
-        }),
-      }
-    );
+    try {
+      await this.apiFetch(
+        `/repos/${this.owner}/${this.repo}/git/refs/heads/${encodeURIComponent(this.branch)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sha: newCommit.sha,
+            force: false,
+          }),
+        }
+      );
+    } catch (err) {
+      if (err.status === 409 || err.status === 422) err.catalogConflict = true;
+      throw err;
+    }
 
     return newCommit.sha;
   }
@@ -318,7 +353,7 @@ export class GitHubDatabase {
   /**
    * Upload a new book (PDF + extracted text JSON + updated index.json) in ONE atomic commit.
    */
-  async uploadBook(book, pages, pdfArrayBuffer, allCatalogBooks, onStatus = () => {}) {
+  async uploadBookNow(book, pages, pdfArrayBuffer, allCatalogBooks, onStatus = () => {}) {
     if (pdfArrayBuffer.byteLength > MAX_SAFE_PDF_BYTES) {
       throw new Error(
         `Skedari PDF është shumë i madh (${(pdfArrayBuffer.byteLength / 1024 / 1024).toFixed(1)} MB). GitHub lejon skedarë deri në ~70 MB përmes API.`
@@ -332,16 +367,15 @@ export class GitHubDatabase {
 
     // Fetch latest remote index first to avoid overwriting books added from another device
     onStatus('Duke sinkronizuar katalogun në GitHub...');
+    const expectedHead = await this.ensureBranchInitialized();
     const remote = await this.fetchIndex();
     const mergedMap = new Map();
     for (const b of remote.books) mergedMap.set(b.id, b);
     for (const b of allCatalogBooks) {
       const existing = mergedMap.get(b.id);
-      if (!existing || (b.updatedAt || 0) >= (existing.updatedAt || 0)) {
-        mergedMap.set(b.id, { ...b, syncedToGithub: true });
-      }
+      mergedMap.set(b.id, catalogBook({ ...mergeBookRecords(existing, b), syncedToGithub: true }));
     }
-    const cleanBook = { ...book, syncedToGithub: true, updatedAt: Date.now() };
+    const cleanBook = catalogBook({ ...mergeBookRecords(mergedMap.get(book.id), book), syncedToGithub: true });
     mergedMap.set(book.id, cleanBook);
 
     const indexJson = JSON.stringify(
@@ -361,7 +395,8 @@ export class GitHubDatabase {
         { path: book.textPath || `library/texts/${book.id}.json`, base64: textBase64 },
         { path: INDEX_PATH, base64: encodeBase64Utf8(indexJson) },
       ],
-      `Shto librin: ${book.title}`
+      `Shto librin: ${book.title}`,
+      expectedHead
     );
 
     return cleanBook;
@@ -370,7 +405,7 @@ export class GitHubDatabase {
   /**
    * Update ONLY library/texts/<id>.json (lightweight fast commit after editing book text or OCR).
    */
-  async saveBookTextOnly(book, pages, commitMessage = '') {
+  async saveBookTextOnlyNow(book, pages, commitMessage = '') {
     const textPath = book.textPath || `library/texts/${book.id}.json`;
     const textJson = JSON.stringify({ id: book.id, title: book.title, pages });
     await this.commitFilesAtomically(
@@ -382,16 +417,15 @@ export class GitHubDatabase {
   /**
    * Update only library/index.json (for reading progress, bookmarks, title edits).
    */
-  async saveIndexCatalog(localBooks, commitMessage = 'Përditëso katalogun Libroteka') {
+  async saveIndexCatalogNow(localBooks, commitMessage = 'Përditëso katalogun Libroteka') {
+    const expectedHead = await this.ensureBranchInitialized();
     const remote = await this.fetchIndex();
     const mergedMap = new Map();
     for (const b of remote.books) mergedMap.set(b.id, b);
     for (const b of localBooks) {
       if (b.syncedToGithub) {
         const existing = mergedMap.get(b.id);
-        if (!existing || (b.updatedAt || 0) >= (existing.updatedAt || 0)) {
-          mergedMap.set(b.id, b);
-        }
+        mergedMap.set(b.id, catalogBook(mergeBookRecords(existing, b)));
       }
     }
 
@@ -407,21 +441,24 @@ export class GitHubDatabase {
 
     await this.commitFilesAtomically(
       [{ path: INDEX_PATH, base64: encodeBase64Utf8(indexJson) }],
-      commitMessage
+      commitMessage,
+      expectedHead
     );
+    return Array.from(mergedMap.values());
   }
 
   /**
    * Delete a book's PDF, text index, and catalog entry from GitHub atomically.
    */
-  async deleteBook(book, remainingCatalogBooks) {
+  async deleteBookNow(book, remainingCatalogBooks) {
+    const expectedHead = await this.ensureBranchInitialized();
     const remote = await this.fetchIndex();
     const remaining = remote.books.filter((b) => b.id !== book.id);
     // Also merge any local progress updates for remaining books
     const localById = new Map(remainingCatalogBooks.map((b) => [b.id, b]));
     const updatedBooks = remaining.map((rb) => {
       const lb = localById.get(rb.id);
-      return lb && (lb.updatedAt || 0) > (rb.updatedAt || 0) ? lb : rb;
+      return catalogBook(mergeBookRecords(rb, lb));
     });
 
     const indexJson = JSON.stringify(
@@ -448,7 +485,7 @@ export class GitHubDatabase {
     if (pdfCheck) filesToCommit.push({ path: pdfPath, delete: true });
     if (textCheck) filesToCommit.push({ path: textPath, delete: true });
 
-    await this.commitFilesAtomically(filesToCommit, `Fshi librin: ${book.title}`);
+    await this.commitFilesAtomically(filesToCommit, `Fshi librin: ${book.title}`, expectedHead);
   }
 
   async fileExists(filePath) {
@@ -526,6 +563,8 @@ export class GitHubDatabase {
       'js/split-reader.js',
       'js/stats.js',
       'js/storage.js',
+      'js/notes-sync.js',
+      'js/pdf-text-utils.js',
       'vendor/qrcode.min.js',
       'vendor/pdf-lib.min.js',
       'vendor/fontkit.umd.min.js',

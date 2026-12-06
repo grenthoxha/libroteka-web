@@ -10,21 +10,21 @@
  *  - Fullscreen Reader Pro, Split-Screen, Flashcards, Quote Cards & GitHub DB Sync
  */
 
-import { storage } from './storage.js?v=23';
-import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=30';
-import { GitHubDatabase } from './github-db.js?v=39';
+import { storage } from './storage.js?v=44';
+import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=44';
+import { GitHubDatabase } from './github-db.js?v=44';
 import {
   searchAllBooks,
   escapeHtml,
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=43';
+import { BookReader } from './reader.js?v=45';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
   coalesceContinuousHighlights,
-} from './reader-extras.js?v=43';
+} from './reader-extras.js?v=45';
 import { FlashcardsManager } from './flashcards.js';
 import { QuoteCardStudio } from './quote-card.js';
 import { SplitComparisonReader } from './split-reader.js';
@@ -59,6 +59,9 @@ const state = {
   progressSyncTimer: null,
   expandedSearchBooks: new Set(),
   globalVoiceRec: null,
+  syncAgain: false,
+  syncRetryDelay: 15000,
+  lastSuccessfulSync: 0,
 };
 
 let githubDb = new GitHubDatabase(state.settings.github);
@@ -87,6 +90,7 @@ const el = {
   notesViewBookSelect: document.getElementById('notesViewBookSelect'),
   notesViewDownloadPdfBtn: document.getElementById('notesViewDownloadPdfBtn'),
   notesViewOpenBookBtn: document.getElementById('notesViewOpenBookBtn'),
+  notesViewSyncBtn: document.getElementById('notesViewSyncBtn'),
   notesViewToolbar: document.getElementById('notesViewToolbar'),
   notesViewTabPdf: document.getElementById('notesViewTabPdf'),
   notesViewTabList: document.getElementById('notesViewTabList'),
@@ -320,7 +324,7 @@ function updateFlashcardBadge() {
 
 let notesViewState = {
   selectedBookId: null,
-  activeTab: 'pdf',
+  activeTab: window.innerWidth <= 820 ? 'list' : 'pdf',
   pdfDoc: null,
   renderToken: 0,
   zoom: 1,
@@ -337,6 +341,7 @@ function getSelectedNotesBook() {
 
 async function renderGlobalNotesView() {
   if (!el.notesViewBookSelect || !el.notesViewPdfStage) return;
+  ++notesViewState.renderToken;
   const booksWithNotes = state.books
     .filter((b) => (b.highlights || []).length > 0)
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -354,6 +359,11 @@ async function renderGlobalNotesView() {
     if (el.notesViewToolbar) el.notesViewToolbar.hidden = true;
     el.notesViewPdfStage.hidden = false;
     el.notesViewListStage.hidden = true;
+    el.notesViewListStage.innerHTML = '';
+    if (notesViewState.pdfDoc) {
+      notesViewState.pdfDoc.destroy().catch(() => {});
+      notesViewState.pdfDoc = null;
+    }
     el.notesViewPdfStage.innerHTML =
       '<div class="notes-preview-empty">Nuk ke ende theksime ose shënime në asnjë libër.<br><br>Hap një libër dhe përdor <strong>🖍 Thekso</strong> mbi tekst — këtu do të shohësh menjëherë faqen e librit me referencat poshtë.</div>';
     return;
@@ -478,6 +488,7 @@ async function renderGlobalNotesPdfPreview(book) {
     stage.innerHTML = '';
     stage.appendChild(frag);
   } catch (err) {
+    if (token !== notesViewState.renderToken) return;
     console.error('Global notes PDF preview failed:', err);
     stage.innerHTML = `<div class="notes-preview-empty">Nuk u hap pamja e shënimeve: ${escapeHtml(err.message)}</div>`;
   }
@@ -499,6 +510,7 @@ function renderGlobalNotesList(book) {
         <span>Faqja ${h.page || 1}</span>
         <div class="notes-preview-list-actions">
           <button type="button" class="btn btn-ghost btn-sm" data-act="jump">Hap te faqja</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-act="edit">Ndrysho</button>
           <button type="button" class="btn btn-ghost btn-sm" data-act="del" title="Fshi">&times;</button>
         </div>
       </div>
@@ -508,18 +520,20 @@ function renderGlobalNotesList(book) {
     card.querySelector('[data-act="jump"]').addEventListener('click', () => {
       openBookInReader(book, { page: h.page || 1 });
     });
+    card.querySelector('[data-act="edit"]').addEventListener('click', async () => {
+      await openBookInReader(book, { page: h.page || 1 });
+      reader.openNoteModal('', h.id, h);
+    });
     card.querySelector('[data-act="del"]').addEventListener('click', async () => {
       const delIds = new Set(h.mergedIds?.length ? h.mergedIds : [h.id]);
-      book.highlights = (book.highlights || []).filter((item) => !delIds.has(item.id));
-      book.updatedAt = Date.now();
-      await storage.saveBook(book);
-      updateFlashcardBadge();
-      if (reader && reader.book?.id === book.id) {
-        reader.book.highlights = book.highlights;
-        reader.renderNotesDrawer();
+      const current = state.books.find((item) => item.id === book.id);
+      if (!current) return;
+      try {
+        await saveBookHighlights(book.id, (current.highlights || []).filter((item) => !delIds.has(item.id)));
+        notify('Shënimi u fshi në këtë pajisje.');
+      } catch (err) {
+        notify(`Shënimi nuk u fshi: ${err.message}`, 'error');
       }
-      renderGlobalNotesView();
-      notify('Shënimi u fshi.');
     });
     frag.appendChild(card);
   }
@@ -553,8 +567,9 @@ function bindGlobalNotesViewEvents() {
   });
   el.notesViewOpenBookBtn?.addEventListener('click', () => {
     const book = getSelectedNotesBook();
-    if (book) openBookInReader(book, { page: book.lastPage || 1 });
+    if (book) openBookInReader(book, { page: book.lastReadPage || 1 });
   });
+  el.notesViewSyncBtn?.addEventListener('click', () => syncWithGitHub({ silent: false }));
 
   // Double-tap zoom on the Notes View book page preview too!
   let lastTap = null;
@@ -646,6 +661,15 @@ async function loadLocalLibrary() {
   populateSearchScopeSelect();
   updateFlashcardBadge();
   flashcardsManager?.renderGlobalView();
+  const activeBook = state.books.find((book) => book.id === reader?.book?.id);
+  if (activeBook) {
+    reader.refreshBookMetadata(activeBook);
+    reader.renderNotesDrawer();
+    if (reader.mode === 'text') reader.renderTextMode();
+    else reader.drawPdfHighlights();
+  }
+  updateNotesSyncStatus();
+  if (state.currentView === 'notes') renderGlobalNotesView();
 }
 
 function renderContinueReadingHero() {
@@ -1419,16 +1443,44 @@ async function openBookInReader(book, options = {}) {
   await reader.open(book, options);
 }
 
-function scheduleCatalogGitHubSync(message = 'Përditëso katalogun Libroteka') {
+function notesSyncMessage() {
+  const pending = state.books.some((book) => book.notesSyncPending);
+  if (!githubDb.isConfigured()) return 'Shënimet ruhen në këtë pajisje. Lidh GitHub për t’i pasur edhe në pajisjet e tjera.';
+  if (state.isSyncing) return 'Shënimet janë ruajtur në pajisje. Duke sinkronizuar…';
+  if (pending && !state.settings.github.autoSync) return 'Ruajtur në pajisje. Shtyp “Sinkronizo tani” për t’i dërguar në GitHub.';
+  if (pending) return 'Ruajtur në pajisje. Në pritje të sinkronizimit me GitHub.';
+  if (!state.lastSuccessfulSync) return 'Shënimet ruhen në pajisje. Shtyp “Sinkronizo tani” për të kontrolluar GitHub.';
+  return 'Shënimet janë të sinkronizuara me GitHub.';
+}
+
+function updateNotesSyncStatus() {
+  document.querySelectorAll('[data-notes-sync-status]').forEach((node) => {
+    node.textContent = notesSyncMessage();
+  });
+}
+
+async function saveBookHighlights(bookId, highlights) {
+  const book = state.books.find((item) => item.id === bookId);
+  const saved = await storage.saveBookHighlights(bookId, highlights, (book?.highlights || []).map((note) => note.id));
+  if (book) Object.assign(book, saved);
+  if (reader?.book?.id === bookId) {
+    reader.refreshBookMetadata(book || saved);
+    reader._notesPreviewDirtyPdf = true;
+    reader.renderNotesDrawer();
+    if (reader.mode === 'text') reader.renderTextMode();
+    else reader.drawPdfHighlights();
+  }
+  updateFlashcardBadge();
+  if (state.currentView === 'notes') renderGlobalNotesView();
+  scheduleCatalogGitHubSync('Përditëso shënimet dhe nënvizimet');
+  return saved;
+}
+
+function scheduleCatalogGitHubSync(message = 'Përditëso katalogun Libroteka', delay = 800) {
+  updateNotesSyncStatus();
   if (!githubDb.isConfigured() || !state.settings.github.autoSync) return;
   clearTimeout(state.progressSyncTimer);
-  state.progressSyncTimer = setTimeout(async () => {
-    try {
-      await githubDb.saveIndexCatalog(state.books, message);
-    } catch (err) {
-      console.warn('Background catalog sync skipped:', err.message);
-    }
-  }, 4500);
+  state.progressSyncTimer = setTimeout(() => syncWithGitHub({ silent: true }), delay);
 }
 
 async function getPdfBufferForBook(book, onStatus = () => {}) {
@@ -1481,6 +1533,7 @@ function setSyncLog(msg) {
 }
 
 async function applyImportedGithubConfig(ghConfig) {
+  state.lastSuccessfulSync = 0;
   state.settings.github = ghConfig;
   storage.saveSettings(state.settings);
   githubDb = new GitHubDatabase(ghConfig);
@@ -1497,9 +1550,11 @@ async function syncWithGitHub({ silent = false } = {}) {
     }
     return false;
   }
-  if (state.isSyncing) return false;
+  if (state.isSyncing) { state.syncAgain = true; return false; }
 
+  clearTimeout(state.progressSyncTimer);
   state.isSyncing = true;
+  updateNotesSyncStatus();
   setSyncStatusVisual('syncing', 'Duke sinkronizuar me GitHub...');
 
   try {
@@ -1514,14 +1569,11 @@ async function syncWithGitHub({ silent = false } = {}) {
     let uploadedBooks = 0;
 
     for (const rBook of remote.books) {
-      const lBook = localMap.get(rBook.id);
-      const merged =
-        lBook && (lBook.updatedAt || 0) > (rBook.updatedAt || 0)
-          ? { ...rBook, ...lBook, syncedToGithub: true }
-          : { ...rBook, syncedToGithub: true };
-
-      await storage.saveBook(merged);
+      const merged = await storage.mergeRemoteBook({ ...rBook, syncedToGithub: true });
       localMap.set(merged.id, merged);
+      const current = state.books.find((book) => book.id === merged.id);
+      if (current) Object.assign(current, merged);
+      if (reader?.book?.id === merged.id) reader.refreshBookMetadata(current || merged);
 
       if (!state.textsById.has(merged.id)) {
         if (!silent) setSyncLog(`Duke shkarkuar indeksin për "${merged.title}"...`);
@@ -1549,12 +1601,21 @@ async function syncWithGitHub({ silent = false } = {}) {
         pdfBuf,
         Array.from(localMap.values())
       );
-      await storage.saveBook(synced);
+      await storage.mergeRemoteBook(synced);
       localMap.set(synced.id, synced);
       uploadedBooks++;
     }
 
+    // Always send local catalog changes, including edits made while offline or before a restart.
+    const snapshot = await storage.getAllBooks();
+    const acknowledged = new Map(snapshot.map((book) => [book.id, book.notesSyncPending]));
+    const committed = await githubDb.saveIndexCatalog(snapshot);
+    for (const book of committed) {
+      await storage.mergeRemoteBook(book, acknowledged.get(book.id));
+    }
     await loadLocalLibrary();
+    state.syncRetryDelay = 15000;
+    state.lastSuccessfulSync = Date.now();
 
     const summary =
       `Sinkronizimi përfundoi: ${state.books.length} libra` +
@@ -1571,6 +1632,10 @@ async function syncWithGitHub({ silent = false } = {}) {
   } catch (err) {
     console.error('Cloud sync error:', err);
     setSyncStatusVisual('error', `Gabim lidhjeje: ${err.message}`);
+    if (state.settings.github.autoSync) {
+      scheduleCatalogGitHubSync('Riprovo sinkronizimin', state.syncRetryDelay);
+      state.syncRetryDelay = Math.min(state.syncRetryDelay * 2, 60000);
+    }
     if (!silent) {
       setSyncLog(`Gabim: ${err.message}`);
       notify(`Sinkronizimi dështoi: ${err.message}`, 'error');
@@ -1578,6 +1643,11 @@ async function syncWithGitHub({ silent = false } = {}) {
     return false;
   } finally {
     state.isSyncing = false;
+    updateNotesSyncStatus();
+    if (state.syncAgain) {
+      state.syncAgain = false;
+      scheduleCatalogGitHubSync();
+    }
   }
 }
 
@@ -1586,6 +1656,12 @@ async function syncWithGitHub({ silent = false } = {}) {
 // ============================================================================
 
 function bindAppEvents() {
+  window.addEventListener('online', () => scheduleCatalogGitHubSync());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' || state.books.some((book) => book.notesSyncPending)) {
+      scheduleCatalogGitHubSync('Sinkronizo shënimet', 0);
+    }
+  });
   el.navItems.forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
@@ -1923,16 +1999,8 @@ async function init() {
       await storage.saveBook(book);
       scheduleCatalogGitHubSync('Përditëso faqerojtësit');
     },
-    onHighlightsChange: async (bookId, highlights) => {
-      const book = state.books.find((b) => b.id === bookId);
-      if (!book) return;
-      book.highlights = highlights;
-      book.updatedAt = Date.now();
-      await storage.saveBook(book);
-      updateFlashcardBadge();
-      if (state.currentView === 'notes') renderGlobalNotesView();
-      scheduleCatalogGitHubSync('Përditëso shënimet dhe nënvizimet');
-    },
+    onHighlightsChange: saveBookHighlights,
+    getNotesSyncStatus: notesSyncMessage,
     onSaveBookTextOcr: async (bookId, updatedPages) => {
       const book = state.books.find((b) => b.id === bookId);
       if (!book) return;

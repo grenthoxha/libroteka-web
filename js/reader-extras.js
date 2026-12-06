@@ -11,6 +11,8 @@
  * Extract Table of Contents (Kapitujt) from a PDFDocumentProxy.
  * Returns flat array: Array<{ title: string, page: number, depth: number }>
  */
+import { cleanQuoteText } from './pdf-text-utils.js';
+
 export async function extractPdfOutline(pdfDoc) {
   if (!pdfDoc) return [];
   try {
@@ -474,14 +476,7 @@ function wrapTextLinesPdf(text, font, fontSize, maxWidth) {
    ========================================================================== */
 
 export function cleanContinuousQuoteText(text) {
-  return String(text || '')
-    .replace(/\r\n?/g, '\n')
-    .replace(/([a-zA-ZëçËÇäöüÄÖÜàèéìòù])-\s*\n\s*([a-zëçäöüàèéìòù])/g, '$1$2')
-    .replace(/\s*\n\s*/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/\s+([,.;:!?…»)\]])/g, '$1')
-    .replace(/([«(\[])\s+/g, '$1')
-    .trim();
+  return cleanQuoteText(text);
 }
 
 function buildCompactTextIndex(rawText) {
@@ -514,10 +509,16 @@ function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
   while (from <= pageIdx.compact.length - qCompact.length) {
     const pos = pageIdx.compact.indexOf(qCompact, from);
     if (pos === -1) break;
-    const rawStart = pageIdx.map[pos];
+    let rawStart = pageIdx.map[pos];
     let rawEnd = pageIdx.map[pos + qCompact.length - 1] + 1;
     // Include immediately attached trailing punctuation (.,!?;:»”') if present in original quote
     const trimmedQ = String(quote || '').trim();
+    const leading = trimmedQ.match(/^([«“"'(\[]+)/)?.[1];
+    if (leading) {
+      const before = rawPageText.slice(Math.max(0, rawStart - leading.length - 2), rawStart);
+      const prefix = before.match(new RegExp(`${leading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`));
+      if (prefix) rawStart -= prefix[0].length;
+    }
     const trailMatch = trimmedQ.match(/([,.;:!?…»”')\]-]+)$/);
     if (trailMatch) {
       const ahead = rawPageText.slice(rawEnd, rawEnd + trailMatch[1].length + 2);
@@ -532,7 +533,9 @@ function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
         rawEnd += adv;
       }
     }
-    hits.push({ rawStart, rawEnd });
+    // Compact matching alone can mistake "a bc" for "ab c" and change the meaning.
+    const fold = (text) => cleanQuoteText(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    if (fold(rawPageText.slice(rawStart, rawEnd)) === fold(quote)) hits.push({ rawStart, rawEnd });
     from = pos + 1;
     if (hits.length >= 24) break;
   }
@@ -667,10 +670,6 @@ function quoteEndsSentence(str) {
   return /[.!?…]["»”')\]]*\s*$/.test(String(str || '').trim());
 }
 
-function quoteStartsContinuation(str) {
-  return /^[a-zëçäöüàèéìòù,.;:!?…\-–—)\]]/.test(String(str || '').trim());
-}
-
 function isLikelyHeadingText(str) {
   const s = String(str || '').trim();
   if (!s || s.length > 75 || /[.!?]$/.test(s)) return false;
@@ -693,7 +692,7 @@ function combineNotesText(noteA, noteB) {
  * continuous sentence or passage in the book so they never show up chopped into pieces.
  */
 export function coalesceContinuousHighlights(highlights, pagesText = [], options = {}) {
-  const { requireSameColor = false } = options;
+  const { requireSameColor = true } = options;
   if (!Array.isArray(highlights) || !highlights.length) return [];
 
   const pageTextMap = new Map();
@@ -770,9 +769,15 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
         continue;
       }
 
+      // Extending a quote keeps its existing comment. Distinct comments stay independent.
+      if (prev.note && cur.note && prev.note.toLowerCase() !== cur.note.toLowerCase()) {
+        pageMerged.push(cur);
+        continue;
+      }
+
       // Check exact duplicate quote+note
       if (prev.quote.toLowerCase() === cur.quote.toLowerCase()) {
-        if (!prev._span || !cur._span || Math.abs(prev._span.rawStart - cur._span.rawStart) <= 8) {
+        if (prev._span && cur._span && prev._span.rawStart === cur._span.rawStart) {
           prev.note = combineNotesText(prev.note, cur.note);
           prev.rectsFrac = mergeRectsFracLists(prev.rectsFrac, cur.rectsFrac);
           prev._geom = getRectsGeometry(prev.rectsFrac);
@@ -797,7 +802,7 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
         bigVerticalBreak = dy > maxH * 1.45;
       }
 
-      const unfinishedSentence = !quoteEndsSentence(prev.quote) || quoteStartsContinuation(cur.quote);
+      const unfinishedSentence = !quoteEndsSentence(prev.quote);
 
       // Check A: Exact book text continuity (authoritative when both match pageText)
       if (prev._span && cur._span && !fontMismatch) {
@@ -817,27 +822,20 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
               shouldMerge = true;
               mergeGap = gapCompact;
               useExactPageSlice = true;
-            } else if (sameColor && !bigVerticalBreak && !isLikelyHeadingText(prev.quote)) {
-              shouldMerge = true;
-              mergeGap = gapCompact;
-              useExactPageSlice = true;
             }
           }
         }
-      } else if (prev._geom && cur._geom && !fontMismatch) {
+      } else if (!rawPageText && prev._geom && cur._geom && !fontMismatch) {
         // Check B: Geometric adjacency fallback (same line or immediately next line)
         const a = prev._geom.last;
         const b = cur._geom.first;
         const lineH = Math.max(a.h, b.h, 0.012);
         const sameLine =
           Math.abs(a.y - b.y) <= lineH * 0.55 &&
-          b.x <= a.x + a.w + lineH * 1.65 &&
+          b.x <= a.x + a.w + lineH * 0.35 &&
           b.x >= a.x - lineH * 0.4;
-        const dy = b.y - (a.y + a.h);
-        const nextLine = dy >= -lineH * 0.35 && dy <= lineH * 1.15;
-
-        if ((sameLine || nextLine) && !isLikelyHeadingText(prev.quote)) {
-          if (unfinishedSentence || sameColor) {
+        if (sameLine && !isLikelyHeadingText(prev.quote)) {
+          if (unfinishedSentence) {
             shouldMerge = true;
           }
         }

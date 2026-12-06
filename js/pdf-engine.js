@@ -9,6 +9,7 @@
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
 import { findMatchesInPage } from './search-engine.js';
+import { fragmentSeparator } from './pdf-text-utils.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   '../vendor/pdfjs/pdf.worker.min.mjs',
@@ -57,12 +58,7 @@ export function reconstructPageText(textContent) {
         currentLine = str;
       } else {
         const gap = lastXEnd !== null ? x - lastXEnd : 0;
-        const needsSpace =
-          gap > fontSize * 0.18 &&
-          currentLine.length > 0 &&
-          !currentLine.endsWith(' ') &&
-          !str.startsWith(' ');
-        currentLine += (needsSpace ? ' ' : '') + str;
+        currentLine += fragmentSeparator(currentLine, str, gap, fontSize) + str;
       }
     } else {
       currentLine = str;
@@ -824,7 +820,7 @@ export function renderPdfTextLayer(textContent, viewport, containerEl, cropTrans
 
     if (lastY !== null && Math.abs(top - lastY) > fontHeight * 0.55) {
       frag.appendChild(document.createTextNode('\n'));
-    } else if (lastY !== null && lastRight !== null && left - lastRight > fontHeight * 0.16) {
+    } else if (lastY !== null && lastRight !== null && left - lastRight > fontHeight * 0.08) {
       frag.appendChild(document.createTextNode(' '));
     }
     lastY = top;

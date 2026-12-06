@@ -1,4 +1,4 @@
-const CACHE_NAME = 'libroteka-shell-v43';
+const CACHE_NAME = 'libroteka-shell-v45';
 const SHARED_CACHE_NAME = 'libroteka-shared-pdfs-v1';
 
 const APP_SHELL = [
@@ -8,6 +8,8 @@ const APP_SHELL = [
   './css/styles.css',
   './js/app.js',
   './js/storage.js',
+  './js/notes-sync.js',
+  './js/pdf-text-utils.js',
   './js/runtime-config.js',
   './js/pdf-engine.js',
   './js/pdf-direct-editor.js',
@@ -47,7 +49,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== CACHE_NAME && k !== SHARED_CACHE_NAME)
+            .filter((k) => k.startsWith('libroteka-shell-') && k !== CACHE_NAME)
             .map((k) => caches.delete(k))
         )
       )
@@ -115,7 +117,11 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match(event.request))
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          return await cache.match(event.request) ||
+            await cache.match(event.request, { ignoreSearch: true }) || Response.error();
+        })
     );
   }
 });

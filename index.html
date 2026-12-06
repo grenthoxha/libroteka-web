@@ -250,9 +250,11 @@
               <select id="notesViewBookSelect" class="compact-select" aria-label="Zgjidh librin për shënimet"></select>
               <button type="button" class="btn btn-primary btn-sm" id="notesViewDownloadPdfBtn" disabled>📄 Shkarko PDF</button>
               <button type="button" class="btn btn-secondary btn-sm" id="notesViewOpenBookBtn" disabled>📖 Hap librin</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="notesViewSyncBtn">Sinkronizo tani</button>
             </div>
           </div>
 
+          <p class="muted-sm" data-notes-sync-status role="status" aria-live="polite"></p>
           <div class="notes-view-toolbar" id="notesViewToolbar" hidden>
             <div class="notes-preview-tabs" role="tablist">
               <button type="button" class="notes-preview-tab active" id="notesViewTabPdf" role="tab" aria-selected="true">📖 Si duket (PDF)</button>
@@ -1158,6 +1160,6 @@
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="./js/app.js?v=43"></script>
+  <script type="module" src="./js/app.js?v=45"></script>
 </body>
 </html>

@@ -4,6 +4,7 @@
  */
 
 import { BUILTIN_DB_CONFIG } from './runtime-config.js';
+import { applyHighlightChanges, mergeBookRecords } from './notes-sync.js';
 
 const DB_NAME = 'libroteka_db';
 const DB_VERSION = 2;
@@ -58,7 +59,7 @@ function openDB() {
       };
       resolve(db);
     };
-    req.onerror = () => reject(req.error);
+    req.onerror = () => { dbPromise = null; reject(req.error); };
   });
   return dbPromise;
 }
@@ -70,10 +71,33 @@ function txRun(storeName, mode, operation) {
         const tx = db.transaction(storeName, mode);
         const store = tx.objectStore(storeName);
         const request = operation(store);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
+        // A successful request can still be rolled back by a failed transaction.
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject(tx.error || request.error || new Error('Ruajtja lokale u ndërpre.'));
+        tx.onerror = () => reject(tx.error || request.error);
       })
   );
+}
+
+function updateBook(id, transform) {
+  return openDB().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction('books', 'readwrite');
+    const store = tx.objectStore('books');
+    const request = store.get(id);
+    let result;
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = () => reject(tx.error || new Error('Ruajtja e shënimeve u ndërpre.'));
+    tx.onerror = () => reject(tx.error);
+    request.onsuccess = () => {
+      try {
+        result = transform(request.result);
+        if (result) store.put(result);
+      } catch (err) {
+        tx.abort();
+        reject(err);
+      }
+    };
+  }));
 }
 
 export const storage = {
@@ -120,6 +144,26 @@ export const storage = {
 
   async saveBook(book) {
     return txRun('books', 'readwrite', (s) => s.put(book));
+  },
+
+  async saveBookHighlights(id, highlights, knownIds = null) {
+    return updateBook(id, (book) => {
+      if (!book) throw new Error('Libri nuk u gjet në këtë pajisje.');
+      const known = new Set(knownIds || (book.highlights || []).map((note) => note.id));
+      const nextIds = new Set(highlights.map((note) => note.id));
+      const unseen = (book.highlights || []).filter((note) => !known.has(note.id) && !nextIds.has(note.id));
+      return applyHighlightChanges(book, [...highlights, ...unseen]);
+    });
+  },
+
+  async mergeRemoteBook(remote, acknowledgedRevision = null) {
+    return updateBook(remote.id, (local) => {
+      const merged = mergeBookRecords(remote, local);
+      if (acknowledgedRevision && local?.notesSyncPending === acknowledgedRevision) {
+        delete merged.notesSyncPending;
+      }
+      return merged;
+    });
   },
 
   async deleteBookLocal(id) {

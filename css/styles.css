@@ -4440,6 +4440,7 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
 }
 
 .notes-preview-list-note {
+  white-space: pre-wrap;
   font-size: 0.85rem;
   color: var(--text-muted);
   padding-left: 10px;
