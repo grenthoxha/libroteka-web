@@ -1,0 +1,802 @@
+/**
+ * Reader Pro Extras for Libroteka:
+ *  - PDF Table of Contents / Outline extractor (Kapitujt)
+ *  - Audio Reader (Text-to-Speech via Web Speech API) with speed control & auto page-turn
+ *  - Reading Focus Timer (Pomodoro) with gentle Web Audio chime
+ *  - On-demand OCR for Scanned PDFs (Tesseract.js v5 supporting sqi + eng)
+ *  - Colored Highlights & Notes -> Obsidian-ready Markdown (.md) Exporter
+ */
+
+/**
+ * Extract Table of Contents (Kapitujt) from a PDFDocumentProxy.
+ * Returns flat array: Array<{ title: string, page: number, depth: number }>
+ */
+export async function extractPdfOutline(pdfDoc) {
+  if (!pdfDoc) return [];
+  try {
+    const outline = await pdfDoc.getOutline();
+    if (!outline || !outline.length) return [];
+
+    const flat = [];
+    const walk = async (items, depth) => {
+      for (const item of items) {
+        let pageNum = null;
+        try {
+          let dest = item.dest;
+          if (typeof dest === 'string') {
+            dest = await pdfDoc.getDestination(dest);
+          }
+          if (Array.isArray(dest) && dest[0]) {
+            const ref = dest[0];
+            if (typeof ref === 'number') {
+              pageNum = ref + 1;
+            } else {
+              const idx = await pdfDoc.getPageIndex(ref);
+              pageNum = idx + 1;
+            }
+          }
+        } catch {
+          // ignore unresolved outline destination
+        }
+
+        if (item.title && pageNum && pageNum >= 1 && pageNum <= pdfDoc.numPages) {
+          flat.push({
+            title: item.title.trim(),
+            page: pageNum,
+            depth: Math.min(depth, 3),
+          });
+        }
+        if (Array.isArray(item.items) && item.items.length) {
+          await walk(item.items, depth + 1);
+        }
+      }
+    };
+
+    await walk(outline, 0);
+    return flat;
+  } catch (err) {
+    console.warn('Could not read PDF outline:', err);
+    return [];
+  }
+}
+
+/**
+ * Audio Reader (Text-to-Speech) Controller
+ */
+export class AudioTtsController {
+  constructor({ getCurrentPageText, onPageFinished, onStateChange, notify }) {
+    this.getCurrentPageText = getCurrentPageText;
+    this.onPageFinished = onPageFinished;
+    this.onStateChange = onStateChange;
+    this.notify = notify;
+
+    this.speaking = false;
+    this.paused = false;
+    this.rate = 1.0;
+    this.rates = [0.85, 1.0, 1.25, 1.5, 1.75];
+  }
+
+  isSupported() {
+    return typeof window !== 'undefined' && 'speechSynthesis' in window;
+  }
+
+  toggle() {
+    if (!this.isSupported()) {
+      this.notify('Shfletuesi nuk e mbështet leximin me zë (TTS).', 'error');
+      return;
+    }
+    if (this.speaking) {
+      this.stop();
+    } else {
+      this.speakCurrentPage();
+    }
+  }
+
+  cycleSpeed() {
+    const idx = this.rates.indexOf(this.rate);
+    this.rate = this.rates[(idx + 1) % this.rates.length];
+    this.onStateChange({ speaking: this.speaking, rate: this.rate });
+    if (this.speaking) {
+      this.stop(true);
+      this.speakCurrentPage();
+    }
+  }
+
+  speakCurrentPage() {
+    if (!this.isSupported()) return;
+    const rawText = (this.getCurrentPageText() || '').replace(/\s+/g, ' ').trim();
+    if (!rawText) {
+      this.notify('Kjo faqe nuk ka tekst për t\'u lexuar me zë.', 'info');
+      this.stop();
+      return;
+    }
+
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(rawText);
+    utter.rate = this.rate;
+
+    // Pick Albanian voice if installed on Android/Windows, otherwise default voice
+    const voices = window.speechSynthesis.getVoices();
+    const sqVoice = voices.find((v) => v.lang?.toLowerCase().startsWith('sq'));
+    if (sqVoice) {
+      utter.voice = sqVoice;
+      utter.lang = sqVoice.lang;
+    }
+
+    this.speaking = true;
+    this.paused = false;
+    this.onStateChange({ speaking: true, rate: this.rate });
+
+    utter.onend = () => {
+      if (!this.speaking) return;
+      const moved = this.onPageFinished();
+      if (moved) {
+        setTimeout(() => {
+          if (this.speaking) this.speakCurrentPage();
+        }, 450);
+      } else {
+        this.stop();
+      }
+    };
+
+    utter.onerror = (e) => {
+      if (e.error !== 'interrupted' && e.error !== 'canceled') {
+        this.stop();
+      }
+    };
+
+    window.speechSynthesis.speak(utter);
+  }
+
+  stop(silent = false) {
+    this.speaking = false;
+    this.paused = false;
+    if (this.isSupported()) {
+      window.speechSynthesis.cancel();
+    }
+    if (!silent) {
+      this.onStateChange({ speaking: false, rate: this.rate });
+    }
+  }
+}
+
+/**
+ * Reading Focus Timer (Pomodoro) Controller
+ */
+export class FocusTimerController {
+  constructor({ onTick, onComplete }) {
+    this.onTick = onTick;
+    this.onComplete = onComplete;
+    this.running = false;
+    this.presetMinutes = 20;
+    this.remainingSec = 20 * 60;
+    this.intervalId = null;
+  }
+
+  format() {
+    const m = Math.floor(this.remainingSec / 60);
+    const s = this.remainingSec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  setPreset(minutes) {
+    this.stop();
+    this.presetMinutes = minutes;
+    this.remainingSec = minutes * 60;
+    this.onTick({ running: false, display: this.format(), minutes });
+  }
+
+  toggle() {
+    if (this.running) {
+      this.pause();
+    } else {
+      this.start();
+    }
+  }
+
+  start() {
+    if (this.running) return;
+    if (this.remainingSec <= 0) this.remainingSec = this.presetMinutes * 60;
+    this.running = true;
+    this.onTick({ running: true, display: this.format(), minutes: this.presetMinutes });
+    this.intervalId = setInterval(() => {
+      this.remainingSec--;
+      if (this.remainingSec <= 0) {
+        this.remainingSec = 0;
+        this.stop();
+        this.playGentleChime();
+        this.onComplete(this.presetMinutes);
+      } else {
+        this.onTick({ running: true, display: this.format(), minutes: this.presetMinutes });
+      }
+    }, 1000);
+  }
+
+  pause() {
+    this.running = false;
+    clearInterval(this.intervalId);
+    this.intervalId = null;
+    this.onTick({ running: false, display: this.format(), minutes: this.presetMinutes });
+  }
+
+  stop() {
+    this.pause();
+  }
+
+  playGentleChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(528, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(660, ctx.currentTime + 0.35);
+      gain.gain.setValueAtTime(0.12, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.8);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.85);
+    } catch {
+      // ignore audio restrictions
+    }
+  }
+}
+
+/**
+ * On-Demand OCR Engine for Scanned PDFs (uses Tesseract.js v5 from jsDelivr)
+ */
+let tesseractLoadPromise = null;
+
+function loadTesseractJs() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (tesseractLoadPromise) return tesseractLoadPromise;
+  tesseractLoadPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+    s.onload = () => resolve(window.Tesseract);
+    s.onerror = () => {
+      tesseractLoadPromise = null;
+      reject(new Error('Nuk u ngarkua motori OCR (Tesseract.js). Kontrollo lidhjen e internetit.'));
+    };
+    document.head.appendChild(s);
+  });
+  return tesseractLoadPromise;
+}
+
+export async function runPdfOcr(pdfDoc, pageNumbers, lang = 'sqi+eng', onProgress = () => {}) {
+  onProgress({ stage: 'Duke ngarkuar motorin OCR...', percent: 4 });
+  const Tesseract = await loadTesseractJs();
+
+  onProgress({ stage: `Duke përgatitur gjuhën (${lang})...`, percent: 10 });
+  const worker = await Tesseract.createWorker(lang);
+
+  const extracted = [];
+  try {
+    for (let i = 0; i < pageNumbers.length; i++) {
+      const pNum = pageNumbers[i];
+      const basePct = 12 + Math.round((i / pageNumbers.length) * 84);
+      onProgress({
+        stage: `Duke lexuar skanimin — Faqja ${pNum} (${i + 1}/${pageNumbers.length})...`,
+        percent: basePct,
+      });
+
+      const page = await pdfDoc.getPage(pNum);
+      const viewport = page.getViewport({ scale: 2.0 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(viewport.width);
+      canvas.height = Math.round(viewport.height);
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      page.cleanup();
+
+      const { data } = await worker.recognize(canvas);
+      extracted.push({ page: pNum, text: (data?.text || '').trim() });
+    }
+    onProgress({ stage: 'OCR përfundoi me sukses!', percent: 100 });
+  } finally {
+    await worker.terminate();
+  }
+
+  return extracted;
+}
+
+/**
+ * Export a book's Colored Highlights, Notes, Bookmarks & Flashcards to Obsidian-ready Markdown (.md)
+ */
+export function exportBookNotesToMarkdown(book) {
+  const lines = [];
+  lines.push(`# ${book.title}`);
+  if (book.author) lines.push(`**Autori:** ${book.author}`);
+  if (book.tags?.length) lines.push(`**Kategori:** ${book.tags.map((t) => `#${t.replace(/\s+/g, '_')}`).join(' ')}`);
+  lines.push(`**Faqe:** ${book.pageCount || '?'} • **Eksportuar:** ${new Date().toLocaleDateString('sq-AL')}`);
+  lines.push('');
+
+  const highlights = [...(book.highlights || [])].sort((a, b) => (a.page || 1) - (b.page || 1));
+  if (highlights.length) {
+    lines.push('## Nënvizime & Shënime');
+    lines.push('');
+    const colorEmojis = { yellow: '🟡', green: '🟢', pink: '🩷', blue: '🔵' };
+    for (const h of highlights) {
+      const badge = colorEmojis[h.color] || '🟡';
+      lines.push(`### ${badge} Faqja ${h.page || 1}`);
+      if (h.quote) lines.push(`> ${h.quote.replace(/\n+/g, '\n> ')}`);
+      if (h.note) lines.push(`\n**Shënim:** ${h.note}`);
+      lines.push('');
+    }
+  }
+
+  const bookmarks = [...(book.bookmarks || [])].sort((a, b) => a.page - b.page);
+  if (bookmarks.length) {
+    lines.push('## Faqerojtës');
+    lines.push('');
+    for (const bm of bookmarks) {
+      lines.push(`- **Faqja ${bm.page}:** ${bm.preview || ''}`);
+    }
+    lines.push('');
+  }
+
+  const flashcards = book.flashcards || [];
+  if (flashcards.length) {
+    lines.push('## Kartela Studimi');
+    lines.push('');
+    for (const fc of flashcards) {
+      lines.push(`- **P (Fq. ${fc.page || 1}):** ${fc.front}`);
+      lines.push(`  - **Përgjigje:** ${fc.back}`);
+    }
+    lines.push('');
+  }
+
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${(book.title || 'shenime').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-shenime.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* ==========================================================================
+   Offline Unicode PDF Notes & Highlights Summary Engine (Single-Book)
+   - exportBookNotesToPdf(book): standalone PDF summary of ONLY this book
+   - appendNotesSummaryToBookPdf(pdfBuf, book): appends summary pages at END of this book's PDF
+   ========================================================================== */
+
+let summaryPdfDepsPromise = null;
+let summaryFontsCache = null;
+
+function loadScriptOnceExtra(src, globalCheck) {
+  if (globalCheck()) return Promise.resolve(globalCheck());
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => resolve(globalCheck());
+    s.onerror = () => reject(new Error(`Nuk u ngarkua moduli: ${src}`));
+    document.head.appendChild(s);
+  });
+}
+
+async function ensureSummaryPdfDeps() {
+  if (!summaryPdfDepsPromise) {
+    summaryPdfDepsPromise = Promise.all([
+      loadScriptOnceExtra('./vendor/pdf-lib.min.js', () => window.PDFLib),
+      loadScriptOnceExtra('./vendor/fontkit.umd.min.js', () => window.fontkit),
+    ]).then(([PDFLib, fontkit]) => ({ PDFLib, fontkit }));
+  }
+  const deps = await summaryPdfDepsPromise;
+  if (!summaryFontsCache) {
+    const [serifRes, boldRes] = await Promise.all([
+      fetch('./vendor/fonts/DejaVuSerif.ttf'),
+      fetch('./vendor/fonts/DejaVuSans-Bold.ttf'),
+    ]);
+    if (!serifRes.ok) {
+      throw new Error('Fonti Unicode Serif offline nuk u gjet.');
+    }
+    const serifBytes = new Uint8Array(await serifRes.arrayBuffer());
+    const boldBytes = boldRes.ok ? new Uint8Array(await boldRes.arrayBuffer()) : serifBytes;
+    summaryFontsCache = {
+      serif: serifBytes,
+      bold: boldBytes,
+    };
+  }
+  return { ...deps, fonts: summaryFontsCache };
+}
+
+function sanitizeForEmbeddedFont(text, font) {
+  const clean = String(text || '').replace(/\r/g, '');
+  const fkFont = font?.embedder?.font;
+  if (!fkFont || typeof fkFont.hasGlyphForCodePoint !== 'function') return clean;
+  let out = '';
+  for (const ch of clean) {
+    if (ch === '\n' || ch === '\t' || /\s/.test(ch)) {
+      out += ch === '\t' ? '  ' : ch;
+      continue;
+    }
+    const cp = ch.codePointAt(0);
+    if (cp != null && fkFont.hasGlyphForCodePoint(cp)) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function wrapTextLinesPdf(text, font, fontSize, maxWidth) {
+  const safe = sanitizeForEmbeddedFont(text, font);
+  const paragraphs = safe.split('\n');
+  const lines = [];
+
+  for (const para of paragraphs) {
+    const words = para.split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      lines.push('');
+      continue;
+    }
+    let cur = '';
+    for (const word of words) {
+      const candidate = cur ? `${cur} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
+        cur = candidate;
+      } else {
+        if (cur) lines.push(cur);
+        // Break overly long single tokens safely
+        if (font.widthOfTextAtSize(word, fontSize) > maxWidth) {
+          let chunk = '';
+          for (const ch of word) {
+            if (font.widthOfTextAtSize(chunk + ch, fontSize) > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          cur = chunk;
+        } else {
+          cur = word;
+        }
+      }
+    }
+    if (cur) lines.push(cur);
+  }
+  return lines;
+}
+
+async function drawNotesSummaryPagesIntoDoc(pdfLibDoc, PDFLib, fontsBytes, book, pageSize = [595.28, 841.89]) {
+  const rawHighlights = [...(book.highlights || [])].sort(
+    (a, b) => (a.page || 1) - (b.page || 1) || (a.createdAt || 0) - (b.createdAt || 0)
+  );
+  // Deduplicate identical quote+page entries so the book summary stays spotless
+  const seen = new Set();
+  const highlights = [];
+  for (const h of rawHighlights) {
+    const key = `${h.page || 1}::${(h.quote || '').replace(/\s+/g, ' ').trim().toLowerCase()}::${(h.note || '').trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    highlights.push(h);
+  }
+  if (!highlights.length) {
+    throw new Error('Ky libër nuk ka ende asnjë theksim ose shënim për përmbledhje.');
+  }
+
+  // Pure classic printed-book typography (DejaVu Serif, black ink on white page — ZERO colored cards/text!)
+  const fontSerif = await pdfLibDoc.embedFont(fontsBytes.serif || fontsBytes.regular, { subset: true });
+
+  const [pageW, pageH] = pageSize;
+  const marginX = Math.max(42, Math.min(64, pageW * 0.115));
+  const marginTop = Math.max(46, Math.min(66, pageH * 0.085));
+  const marginBot = Math.max(44, Math.min(58, pageH * 0.08));
+  const contentW = pageW - marginX * 2;
+  const createdPages = [];
+
+  const bookInk = PDFLib.rgb(0.08, 0.08, 0.08);
+  const refInk = PDFLib.rgb(0.32, 0.32, 0.32);
+  const ruleInk = PDFLib.rgb(0.7, 0.7, 0.7);
+
+  const bodySize = 10.6;
+  const bodyLeading = 15.8;
+  const noteSize = 9.8;
+  const noteLeading = 14.5;
+  const supSize = 6.8;
+  const supRise = 4.2;
+  const fnSize = 8.2;
+  const fnLeading = 11.5;
+
+  const drawCenteredText = (targetPage, text, yPos, size, color = bookInk) => {
+    const clean = sanitizeForEmbeddedFont(text, fontSerif);
+    if (!clean) return;
+    const w = fontSerif.widthOfTextAtSize(clean, size);
+    const x = Math.max(marginX, (pageW - w) / 2);
+    targetPage.drawText(clean, { x, y: yPos, size, font: fontSerif, color });
+  };
+
+  const calcFootnoteHeight = (fnEntries) => {
+    if (!fnEntries.length) return 0;
+    const totalLines = fnEntries.reduce((sum, lines) => sum + lines.length, 0);
+    // breathing space above separator + separator + gap + lines
+    return 14 + 9 + totalLines * fnLeading + 6;
+  };
+
+  const flushPageFootnotes = (targetPage, fnEntries) => {
+    if (!fnEntries.length) return;
+    const totalLines = fnEntries.reduce((sum, lines) => sum + lines.length, 0);
+    const blockTopY = marginBot + totalLines * fnLeading + 10;
+
+    // Classic left-aligned short book footnote separator rule (~32% of text width)
+    const fnRuleW = Math.min(132, contentW * 0.34);
+    targetPage.drawRectangle({
+      x: marginX,
+      y: blockTopY,
+      width: fnRuleW,
+      height: 0.55,
+      color: ruleInk,
+    });
+
+    let fy = blockTopY - 11;
+    for (const lines of fnEntries) {
+      for (const fl of lines) {
+        if (fl) {
+          targetPage.drawText(fl, {
+            x: marginX,
+            y: fy,
+            size: fnSize,
+            font: fontSerif,
+            color: refInk,
+          });
+        }
+        fy -= fnLeading;
+      }
+    }
+  };
+
+  const addFreshPage = () => {
+    const p = pdfLibDoc.addPage([pageW, pageH]);
+    p.drawRectangle({ x: 0, y: 0, width: pageW, height: pageH, color: PDFLib.rgb(1, 1, 1) });
+    createdPages.push(p);
+    return p;
+  };
+
+  let page = addFreshPage();
+  let y = pageH - marginTop;
+  let pageFootnotes = [];
+
+  const turnToFreshPage = () => {
+    flushPageFootnotes(page, pageFootnotes);
+    pageFootnotes = [];
+    page = addFreshPage();
+    y = pageH - marginTop;
+  };
+
+  const ensureSpace = (neededH, extraFnLines = 0) => {
+    const projectedFnH =
+      pageFootnotes.length > 0
+        ? calcFootnoteHeight(pageFootnotes) + extraFnLines * fnLeading
+        : extraFnLines > 0
+          ? 14 + 9 + extraFnLines * fnLeading + 6
+          : 0;
+    if (y - neededH < marginBot + projectedFnH) {
+      turnToFreshPage();
+    }
+  };
+
+  // Classic Book Chapter Opening ("S H Ë N I M E")
+  drawCenteredText(page, 'S H Ë N I M E', y, 9, refInk);
+  y -= 24;
+
+  const titleLines = wrapTextLinesPdf(book.title || 'Libër', fontSerif, 14.5, contentW * 0.9);
+  for (const tl of titleLines) {
+    drawCenteredText(page, tl, y, 14.5, bookInk);
+    y -= 20;
+  }
+
+  if (book.author) {
+    y -= 2;
+    drawCenteredText(page, book.author, y, 10, refInk);
+    y -= 16;
+  }
+
+  // Subtle centered book-style divider hairline
+  y -= 4;
+  const ruleW = Math.min(78, contentW * 0.25);
+  page.drawRectangle({
+    x: (pageW - ruleW) / 2,
+    y,
+    width: ruleW,
+    height: 0.6,
+    color: ruleInk,
+  });
+  y -= 28;
+
+  const bookTitleClean = (book.title || 'Libër').trim();
+  const bookAuthorClean = (book.author || '').trim();
+
+  // Render each highlight & note as clean, classic printed book prose with raised superscript numerals
+  // and scholarly bottom-of-page footnotes just like real printed books!
+  for (let idx = 0; idx < highlights.length; idx++) {
+    const h = highlights[idx];
+    const refNum = idx + 1;
+    const supLabel = sanitizeForEmbeddedFont(String(refNum), fontSerif);
+    const supW = fontSerif.widthOfTextAtSize(supLabel, supSize);
+    const cleanQuote = (h.quote || '').replace(/\s+/g, ' ').trim();
+    const cleanNote = (h.note || '').replace(/\r/g, '').trim();
+
+    const refCitation = `${refNum}. Fq. ${h.page || 1}`;
+    const fnLines = wrapTextLinesPdf(refCitation, fontSerif, fnSize, contentW);
+    let footnoteAdded = false;
+
+    const attachFootnote = () => {
+      if (!footnoteAdded) {
+        pageFootnotes.push(fnLines);
+        footnoteAdded = true;
+      }
+    };
+
+    if (cleanQuote) {
+      const quoteLines = wrapTextLinesPdf(cleanQuote, fontSerif, bodySize, contentW);
+      // Avoid stranding a single orphan first line at the bottom of a page
+      ensureSpace(Math.min(quoteLines.length, 2) * bodyLeading + 10, fnLines.length);
+
+      for (let li = 0; li < quoteLines.length; li++) {
+        ensureSpace(bodyLeading, footnoteAdded ? 0 : fnLines.length);
+        const lineText = quoteLines[li];
+        const isLastLine = li === quoteLines.length - 1;
+        if (lineText) {
+          page.drawText(lineText, { x: marginX, y, size: bodySize, font: fontSerif, color: bookInk });
+        }
+
+        // Draw raised classic book superscript reference numeral right after the final character
+        if (isLastLine) {
+          const lineW = lineText ? fontSerif.widthOfTextAtSize(lineText, bodySize) : 0;
+          const supX = Math.min(marginX + contentW - supW, marginX + lineW + 1.5);
+          page.drawText(supLabel, {
+            x: supX,
+            y: y + supRise,
+            size: supSize,
+            font: fontSerif,
+            color: bookInk,
+          });
+          attachFootnote();
+        }
+        y -= bodyLeading;
+      }
+    }
+
+    if (cleanNote) {
+      const noteIndent = cleanQuote ? 14 : 0;
+      const notePrefix = cleanQuote ? 'Shënim: ' : '';
+      const noteLines = wrapTextLinesPdf(`${notePrefix}${cleanNote}`, fontSerif, noteSize, contentW - noteIndent);
+      if (cleanQuote) y -= 2;
+      ensureSpace(Math.min(noteLines.length, 2) * noteLeading, footnoteAdded ? 0 : fnLines.length);
+
+      for (let ni = 0; ni < noteLines.length; ni++) {
+        ensureSpace(noteLeading, footnoteAdded ? 0 : fnLines.length);
+        const nl = noteLines[ni];
+        if (nl) {
+          page.drawText(nl, {
+            x: marginX + noteIndent,
+            y,
+            size: noteSize,
+            font: fontSerif,
+            color: bookInk,
+          });
+        }
+        if (!cleanQuote && ni === noteLines.length - 1) {
+          const nlW = nl ? fontSerif.widthOfTextAtSize(nl, noteSize) : 0;
+          const supX = Math.min(marginX + contentW - supW, marginX + noteIndent + nlW + 1.5);
+          page.drawText(supLabel, {
+            x: supX,
+            y: y + supRise,
+            size: supSize,
+            font: fontSerif,
+            color: bookInk,
+          });
+          attachFootnote();
+        }
+        y -= noteLeading;
+      }
+    }
+
+    // Classic paragraph breathing space between entries
+    y -= 13;
+  }
+
+  // Flush footnotes for the final page!
+  flushPageFootnotes(page, pageFootnotes);
+
+  // Quiet classic running title on pages 2+ and centered book page numbers at bottom
+  const shortTitle = sanitizeForEmbeddedFont(
+    (book.title || 'Shënime').length > 48 ? `${(book.title || '').slice(0, 46)}…` : book.title || 'Shënime',
+    fontSerif
+  );
+  createdPages.forEach((p, i) => {
+    if (i > 0) {
+      drawCenteredText(p, shortTitle, pageH - Math.max(24, marginTop * 0.48), 8, refInk);
+    }
+    drawCenteredText(p, `${i + 1}`, Math.max(18, marginBot * 0.42), 8.8, refInk);
+  });
+
+  return createdPages.length;
+}
+
+/**
+ * Build raw PDF bytes for ONLY this book's classic printed-book notes & highlights summary.
+ * Reused for both live in-app PDF.js canvas preview and direct file download!
+ */
+export async function buildBookSummaryPdfBytes(book, pageSize = [595.28, 841.89]) {
+  const { PDFLib, fontkit, fonts } = await ensureSummaryPdfDeps();
+  const doc = await PDFLib.PDFDocument.create();
+  if (fontkit) doc.registerFontkit(fontkit);
+
+  const pageCount = await drawNotesSummaryPagesIntoDoc(doc, PDFLib, fonts, book, pageSize);
+  const bytes = await doc.save();
+  return { bytes, pageCount };
+}
+
+/**
+ * Generate & download a standalone PDF containing ONLY this book's highlights & notes.
+ */
+export async function exportBookNotesToPdf(book) {
+  const { bytes, pageCount } = await buildBookSummaryPdfBytes(book, [595.28, 841.89]);
+
+  const blob = new Blob([bytes], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  const safeName = (book.title || 'shenime')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  a.download = `${safeName || 'liber'}-shenime.pdf`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return { addedPagesCount: pageCount };
+}
+
+/**
+ * Append ONLY this book's formatted highlights & notes summary pages directly at the END
+ * of this book's own PDF binary (cleanly replacing any previously appended summary pages).
+ */
+export async function appendNotesSummaryToBookPdf(rawPdfBuffer, book) {
+  if (!rawPdfBuffer) throw new Error('Skedari PDF i këtij libri nuk u gjet.');
+  const { PDFLib, fontkit, fonts } = await ensureSummaryPdfDeps();
+  const doc = await PDFLib.PDFDocument.load(new Uint8Array(rawPdfBuffer), {
+    ignoreEncryption: true,
+  });
+  if (fontkit) doc.registerFontkit(fontkit);
+
+  // Remove previously appended Libroteka notes summary pages so re-running never duplicates!
+  const prevSummaryCount = Number(book.notesSummaryPagesCount) || 0;
+  if (prevSummaryCount > 0 && doc.getPageCount() > prevSummaryCount) {
+    for (let i = 0; i < prevSummaryCount; i++) {
+      doc.removePage(doc.getPageCount() - 1);
+    }
+  }
+
+  const baseCount = doc.getPageCount();
+  let targetSize = [595.28, 841.89];
+  if (baseCount > 0) {
+    const lastPage = doc.getPage(baseCount - 1);
+    const sz = lastPage.getSize();
+    if (sz.width >= 320 && sz.height >= 420) {
+      targetSize = [sz.width, sz.height];
+    }
+  }
+
+  const addedPagesCount = await drawNotesSummaryPagesIntoDoc(doc, PDFLib, fonts, book, targetSize);
+  const modifiedBytes = await doc.save();
+
+  return {
+    buffer: modifiedBytes.buffer,
+    addedPagesCount,
+    firstSummaryPageNum: baseCount + 1,
+    totalPages: baseCount + addedPagesCount,
+  };
+}

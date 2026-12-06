@@ -1,0 +1,1163 @@
+<!DOCTYPE html>
+<html lang="sq" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#C85A32" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="description" content="Libroteka — Biblioteka jote personale e librave PDF me kërkim të shpejtë dhe sinkronizim në GitHub." />
+  <title>Libroteka — Biblioteka & Kërkimi PDF</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/styles.css?v=38" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Desktop Sidebar -->
+    <aside class="sidebar" aria-label="Navigimi kryesor">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" />
+            <path d="M8 7h6" />
+            <path d="M8 11h8" />
+          </svg>
+        </div>
+        <div>
+          <span class="brand-title">Libroteka</span>
+          <span class="brand-subtitle">Lexo & Kërko PDF</span>
+        </div>
+      </div>
+
+      <button type="button" class="btn btn-primary btn-upload-full" id="sidebarUploadBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <span>Ngarko Libër PDF</span>
+      </button>
+
+      <nav class="sidebar-nav">
+        <button type="button" class="nav-item active" data-view="library">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></svg>
+          <span>Biblioteka</span>
+          <span class="nav-badge" id="navBookCount">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>Kërko në Libra</span>
+        </button>
+        <button type="button" class="nav-item" data-view="notes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/><path d="M8 7h8"/><path d="M8 11h6"/></svg>
+          <span>Shënimet</span>
+          <span class="nav-badge" id="navNotesCount">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="flashcards" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M7 10h10"/><path d="M7 14h6"/></svg>
+          <span>Kartela Studimi</span>
+          <span class="nav-badge" id="navFlashcardCount">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button type="button" class="btn btn-ghost btn-sm sync-trigger-btn" id="sidebarSyncBtn" title="Sinkronizo">
+          <svg class="sync-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          <span id="sidebarSyncLabel">Sinkronizo</span>
+        </button>
+        <button type="button" class="btn btn-ghost btn-icon theme-toggle-btn" id="sidebarThemeBtn" title="Ndrysho temën (Dritë / Natë)" aria-label="Ndrysho temën">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Mobile Top Bar -->
+      <header class="mobile-header">
+        <div class="brand-compact">
+          <div class="brand-mark small" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" />
+              <path d="M8 7h6" /><path d="M8 11h8" />
+            </svg>
+          </div>
+          <span class="brand-title">Libroteka</span>
+        </div>
+        <div class="mobile-header-actions">
+          <button type="button" class="icon-pill sync-trigger-btn" id="mobileSyncBtn" aria-label="Sinkronizo">
+            <svg class="sync-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          </button>
+          <button type="button" class="icon-pill theme-toggle-btn" id="mobileThemeBtn" aria-label="Ndrysho temën">
+            <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" id="mobileUploadBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>Ngarko</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Hidden File Input -->
+      <input type="file" id="pdfFileInput" accept="application/pdf,.pdf" multiple hidden />
+
+      <!-- VIEW 1: LIBRARY -->
+      <main id="view-library" class="view active">
+        <div class="view-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Biblioteka ime</h1>
+              <p class="page-subtitle" id="libraryStats">Ngarko libra PDF për t'i lexuar dhe kërkuar brenda tyre.</p>
+            </div>
+            <div class="page-header-controls">
+              <div class="input-with-icon filter-input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input type="search" id="libraryFilterInput" placeholder="Filtro librat..." autocomplete="off" />
+              </div>
+              <button type="button" class="btn btn-secondary" id="quickGlobalSearchBtn" hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/><circle cx="12" cy="10" r="2.5"/><path d="m14 12 1.5 1.5"/></svg>
+                <span>Kërko brenda tekstit</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Continue Reading Hero Card + Reading Stats -->
+          <section class="continue-reading-card card" id="continueReadingSection" hidden>
+            <div class="continue-left">
+              <div class="continue-cover" id="continueCover"></div>
+              <div class="continue-info">
+                <span class="continue-eyebrow">Vazhdo leximin</span>
+                <h2 id="continueBookTitle">Titulli</h2>
+                <p id="continueBookMeta">Faqja 1 / 1 • ~10 min të mbetura</p>
+                <div class="continue-progress-bar"><div id="continueProgressFill"></div></div>
+              </div>
+            </div>
+            <div class="continue-right">
+              <div class="stats-mini-grid">
+                <div class="stat-pill"><strong id="statPagesToday">0</strong><span>Sot (fq)</span></div>
+                <div class="stat-pill"><strong id="statPagesWeek">0</strong><span>7 ditë</span></div>
+                <div class="stat-pill"><strong id="statStreak">0</strong><span>Seri ditësh</span></div>
+              </div>
+              <button type="button" class="btn btn-primary" id="continueReadBtn">Vazhdo tani</button>
+            </div>
+          </section>
+
+          <!-- Reading Status Shelves & Favorites Filter Bar -->
+          <div class="shelf-pills" id="shelfPillsBar" role="tablist" aria-label="Raftet e leximit" hidden>
+            <button type="button" class="shelf-pill active" data-shelf="all">Të gjitha <span class="shelf-cnt" id="cntShelfAll">0</span></button>
+            <button type="button" class="shelf-pill" data-shelf="reading">Duke lexuar <span class="shelf-cnt" id="cntShelfReading">0</span></button>
+            <button type="button" class="shelf-pill" data-shelf="to-read">Për të lexuar <span class="shelf-cnt" id="cntShelfToRead">0</span></button>
+            <button type="button" class="shelf-pill" data-shelf="finished">Të përfunduara <span class="shelf-cnt" id="cntShelfFinished">0</span></button>
+            <button type="button" class="shelf-pill" data-shelf="favorites">★ Të preferuarat <span class="shelf-cnt" id="cntShelfFavorites">0</span></button>
+          </div>
+
+          <!-- Custom Category Tags Filter Bar -->
+          <div class="tag-filter-bar" id="tagFilterBar" hidden></div>
+
+          <!-- Dropzone / Empty state -->
+          <div class="empty-library" id="emptyLibraryState" hidden>
+            <div class="dropzone-card" id="libraryDropzone">
+              <div class="dropzone-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" />
+                  <path d="M12 7v6" /><path d="m9 10 3-3 3 3" />
+                </svg>
+              </div>
+              <h2>Shto librin tënd të parë PDF</h2>
+              <p>Tërhiq skedarët PDF këtu ose kliko butonin më poshtë. Teksti indeksohet automatikisht për kërkim të menjëhershëm.</p>
+              <div class="dropzone-actions">
+                <button type="button" class="btn btn-primary" id="emptyUploadBtn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  <span>Zgjidh PDF</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Books Grid -->
+          <div class="books-grid" id="booksGrid"></div>
+        </div>
+      </main>
+
+      <!-- VIEW 2: GLOBAL & SPECIFIC-BOOK SEARCH -->
+      <main id="view-search" class="view">
+        <div class="view-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Kërko brenda librave</h1>
+            </div>
+          </div>
+
+          <section class="search-panel card">
+            <div class="search-bar-row">
+              <div class="input-with-icon search-main-input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input
+                  type="search"
+                  id="globalSearchInput"
+                  placeholder="Shkruaj fjalën ose frazën (p.sh. historia, Shqipëria)..."
+                  autocomplete="off"
+                />
+                <div class="search-input-right-tools">
+                  <button type="button" class="voice-btn" id="globalVoiceSearchBtn" title="Kërko me zë" aria-label="Kërko me zë" hidden>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                  </button>
+                  <button type="button" class="clear-input-btn" id="clearGlobalSearchBtn" hidden aria-label="Pastro kërkimin">&times;</button>
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary" id="runGlobalSearchBtn">Kërko</button>
+            </div>
+
+            <div class="search-filters-row">
+              <div class="scope-select-wrap">
+                <label for="searchScopeSelect">Kërko në:</label>
+                <select id="searchScopeSelect">
+                  <option value="all">Të gjithë librat</option>
+                </select>
+              </div>
+
+              <div class="search-toggles-group">
+                <label class="checkbox-pill" title="Kur është aktive, 'shqiperi' gjen edhe 'Shqipëri'">
+                  <input type="checkbox" id="diacriticToggle" checked />
+                  <span>Injorimi i ë / ç</span>
+                </label>
+                <label class="checkbox-pill" title="Gjen fjalën edhe me 1-2 gabime shtypi (p.sh. 'shqperia' -> 'Shqipëria')">
+                  <input type="checkbox" id="fuzzyToggle" checked />
+                  <span>Tolerancë gabimesh</span>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <div class="search-summary-bar" id="globalSearchSummary" hidden></div>
+
+          <div class="search-results-container" id="globalSearchResults"></div>
+        </div>
+      </main>
+
+      <!-- VIEW 2B: NOTES & CLASSIC BOOK-PAGE PREVIEW (SHËNIMET) -->
+      <main id="view-notes" class="view">
+        <div class="view-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Shënimet e Librave</h1>
+              <p class="page-subtitle" id="notesViewSubtitle">Shiko të gjitha theksimet dhe pamjen klasike të faqes me referenca poshtë.</p>
+            </div>
+            <div class="page-header-controls">
+              <select id="notesViewBookSelect" class="compact-select" aria-label="Zgjidh librin për shënimet"></select>
+              <button type="button" class="btn btn-primary btn-sm" id="notesViewDownloadPdfBtn" disabled>📄 Shkarko PDF</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="notesViewOpenBookBtn" disabled>📖 Hap librin</button>
+            </div>
+          </div>
+
+          <div class="notes-view-toolbar" id="notesViewToolbar" hidden>
+            <div class="notes-preview-tabs" role="tablist">
+              <button type="button" class="notes-preview-tab active" id="notesViewTabPdf" role="tab" aria-selected="true">📖 Si duket (PDF)</button>
+              <button type="button" class="notes-preview-tab" id="notesViewTabList" role="tab" aria-selected="false">📝 Lista</button>
+            </div>
+            <span class="muted-sm" id="notesViewCountMeta"></span>
+          </div>
+
+          <div class="notes-view-stage-wrap" id="notesViewStageWrap">
+            <div class="notes-preview-pdf-stage" id="notesViewPdfStage"></div>
+            <div class="notes-preview-list-stage" id="notesViewListStage" hidden></div>
+          </div>
+        </div>
+      </main>
+
+      <!-- VIEW 3: FLASHCARDS (KARTELA STUDIMI) -->
+      <main id="view-flashcards" class="view">
+        <div class="view-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Kartela Studimi</h1>
+              <p class="page-subtitle" id="flashcardsStats">Krijo kartela studimi direkt nga çdo libër dhe eksportoji për Anki.</p>
+            </div>
+            <div class="page-header-controls">
+              <select id="flashcardsBookFilter" class="compact-select" aria-label="Filtro kartelat sipas librit">
+                <option value="all">Të gjithë librat</option>
+              </select>
+              <button type="button" class="btn btn-primary" id="practiceFlashcardsBtn" disabled>Përsërit tani</button>
+              <button type="button" class="btn btn-secondary" id="exportFlashcardsCsvBtn" disabled>Eksporto Anki (.csv)</button>
+            </div>
+          </div>
+
+          <div class="flashcards-grid" id="flashcardsList"></div>
+        </div>
+      </main>
+
+      <!-- VIEW 4: GITHUB DATABASE SETTINGS -->
+      <main id="view-settings" class="view">
+        <div class="view-container settings-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">GitHub Databaza</h1>
+              <p class="page-subtitle">Përdor një repository në GitHub (publik ose privat) për të ruajtur librat, indeksin e kërkimit, kartelat dhe faqen ku ke mbetur.</p>
+            </div>
+          </div>
+
+          <section class="card settings-card">
+            <div class="settings-status-header">
+              <div class="connection-pill" id="settingsConnectionPill">
+                <span class="status-dot" id="settingsStatusDot"></span>
+                <span id="settingsConnectionText">Nuk është lidhur</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm sync-trigger-btn" id="settingsSyncNowBtn">
+                <svg class="sync-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                <span>Sinkronizo tani</span>
+              </button>
+            </div>
+
+            <form id="githubSettingsForm" class="settings-form">
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="ghOwner">GitHub Username / Owner</label>
+                  <input type="text" id="ghOwner" placeholder="p.sh. emri-yt" autocomplete="off" required />
+                </div>
+                <div class="form-group">
+                  <label for="ghRepo">Emri i Repository-t</label>
+                  <input type="text" id="ghRepo" placeholder="p.sh. librat-e-mi-db" autocomplete="off" required />
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="ghBranch">Dega (Branch)</label>
+                  <input type="text" id="ghBranch" value="main" placeholder="main" autocomplete="off" required />
+                </div>
+                <div class="form-group">
+                  <label for="ghToken">Personal Access Token (PAT)</label>
+                  <div class="password-input-wrap">
+                    <input type="password" id="ghToken" placeholder="ghp_... ose github_pat_..." autocomplete="off" required />
+                    <button type="button" class="btn-inline-eye" id="toggleTokenVisBtn" aria-label="Shfaq/Fshih tokenin">Shfaq</button>
+                  </div>
+                </div>
+              </div>
+
+              <label class="checkbox-row">
+                <input type="checkbox" id="ghAutoSync" checked />
+                <span>Sinkronizo automatikisht kur ngarkoj ose fshij libra</span>
+              </label>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="saveAndTestGithubBtn">Ruaj, Testo & Sinkronizo</button>
+                <button type="button" class="btn btn-secondary" id="buildAndroidApkBtn">🚀 Publiko & Ndërto Android APK</button>
+                <a class="btn btn-ghost" href="https://github.com/settings/tokens/new?description=Libroteka&scopes=repo,workflow" target="_blank" rel="noopener noreferrer">🔑 Krijo Token</a>
+                <button type="button" class="btn btn-ghost danger-text" id="disconnectGithubBtn">Shkëput</button>
+              </div>
+            </form>
+
+            <div class="sync-log-box" id="syncLogBox" hidden></div>
+            <div class="sync-log-box" id="apkBuildResultBox" hidden></div>
+
+            <!-- 3-Second Android QR Sync Box -->
+            <div class="qr-sync-section">
+              <div class="qr-sync-header">
+                <div>
+                  <strong>Lidhje e shpejtë me telefonin Android (QR Code)</strong>
+                  <p class="muted-sm">Gjenero një QR Code (krijohet 100% lokalisht) dhe skanoje në telefon pa shkruar tokenin me dorë.</p>
+                </div>
+                <div class="qr-sync-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="showQrSyncBtn">Shfaq QR</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="toggleImportCodeBtn">Importo me Kod</button>
+                </div>
+              </div>
+
+              <div class="qr-display-box" id="qrDisplayBox" hidden>
+                <canvas id="qrSyncCanvas"></canvas>
+                <div class="qr-code-meta">
+                  <p class="muted-sm">Skanoje këtë QR me kamerën e telefonit Android ose kopjo kodin më poshtë:</p>
+                  <div class="qr-copy-row">
+                    <input type="text" id="qrSyncCodeOutput" readonly />
+                    <button type="button" class="btn btn-secondary btn-sm" id="copyQrCodeBtn">Kopjo</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="qr-import-box" id="qrImportBox" hidden>
+                <div class="qr-copy-row">
+                  <input type="text" id="qrSyncCodeInput" placeholder="Ngjit kodin e sinkronizimit nga PC..." />
+                  <button type="button" class="btn btn-primary btn-sm" id="applyQrCodeBtn">Lidh tani</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="card guide-card">
+            <h2>Si ta konfigurosh në 2 minuta (PC & Android)</h2>
+            <ol class="guide-steps">
+              <li>
+                <strong>Krijo një repository privat në GitHub</strong> (p.sh. <code>librat-e-mi-db</code>).
+              </li>
+              <li>
+                <strong>Krijo një Personal Access Token:</strong> Shko te GitHub &rarr; <em>Settings</em> &rarr; <em>Developer settings</em> &rarr; <em>Fine-grained tokens</em> (zgjidh repository-n e librave dhe jepi lejen <strong>Contents: Read and write</strong>) ose <em>Tokens (classic)</em> me scope <code>repo</code>.
+              </li>
+              <li>
+                <strong>Vendos të dhënat më lart</strong> në kompjuter dhe në telefonin Android. Sapo lidhesh, ikona dhe butoni i GitHub fshihen automatikisht (mund ta rihapësh kurdo duke klikuar 3 herë mbi "Libroteka" ose <code>Ctrl+Shift+G</code>).
+              </li>
+              <li>
+                <strong>Share direkt në Android:</strong> Pasi ta instalosh si aplikacion PWA në Chrome, mund t'i bësh <em>Share &rarr; Libroteka</em> çdo skedari PDF nga WhatsApp/Telegram!
+              </li>
+            </ol>
+
+            <div class="storage-tools">
+              <div>
+                <strong>Menaxheri Offline (Cache PDF)</strong>
+                <p class="muted-sm" id="offlineManagerStats">Duke llogaritur hapësirën lokale...</p>
+              </div>
+              <div class="storage-tools-btns">
+                <button type="button" class="btn btn-primary btn-sm" id="downloadAllOfflineBtn">Ruaj të gjithë Offline</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="clearCacheBtn">Pastro Cache PDF</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- Mobile Bottom Navigation (Android-friendly) -->
+    <nav class="mobile-bottom-nav" aria-label="Navigimi celular">
+      <button type="button" class="bottom-nav-item active" data-view="library">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></svg>
+        <span>Biblioteka</span>
+      </button>
+      <button type="button" class="bottom-nav-item" data-view="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span>Kërko</span>
+      </button>
+      <button type="button" class="bottom-nav-item" data-view="notes">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/><path d="M8 7h8"/><path d="M8 11h6"/></svg>
+        <span>Shënime</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- FULLSCREEN BOOK READER OVERLAY -->
+  <div id="readerOverlay" class="reader-overlay" hidden aria-modal="true" role="dialog">
+    <!-- Multi-Book Open Tabs Strip -->
+    <div class="reader-tabs-bar" id="readerTabsBar" hidden>
+      <div class="reader-tabs-list" id="readerTabsList"></div>
+      <div class="reader-tab-add-wrap">
+        <select id="readerQuickSwitchSelect" class="reader-tab-select" aria-label="Hap libër tjetër në tab">
+          <option value="">+ Hap libër...</option>
+        </select>
+      </div>
+    </div>
+
+    <header class="reader-header">
+      <div class="reader-header-left">
+        <button type="button" class="btn-reader-icon" id="readerBackBtn" aria-label="Kthehu te biblioteka" title="Kthehu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <div class="reader-book-meta">
+          <div class="reader-title-row">
+            <h2 id="readerBookTitle">Titulli i librit</h2>
+            <button type="button" class="btn-reader-edit-title" id="readerEditTitleBtn" title="Ndrysho emrin e librit" aria-label="Ndrysho emrin e librit">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+            </button>
+          </div>
+          <span id="readerPageMeta">Faqja 1 / 1</span>
+        </div>
+      </div>
+
+      <div class="reader-header-right">
+        <div class="mode-segmented" role="group" aria-label="Mënyra e leximit">
+          <button type="button" class="mode-btn active" id="readerModePdfBtn" data-mode="pdf">PDF</button>
+          <button type="button" class="mode-btn" id="readerModeTextBtn" data-mode="text">Tekst</button>
+        </div>
+
+        <button type="button" class="btn-reader-icon" id="readerSearchToggleBtn" aria-label="Kërko brenda këtij libri" title="Kërko brenda këtij libri (Ctrl+F)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        </button>
+
+        <button type="button" class="btn-reader-icon" id="readerBookmarkToggleBtn" aria-label="Shto faqerojtës" title="Faqerojtës">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+        </button>
+
+        <button type="button" class="btn-reader-icon" id="readerDrawerToggleBtn" aria-label="Paneli i rezultateve, faqerojtësve dhe kartelave" title="Rezultate, Faqerojtës & Kartela">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Reader Pro Tools Strip (5 clean primary tools on mobile + "Më shumë" modern bottom sheet!) -->
+    <div class="reader-tools-strip" id="readerToolsStrip">
+      <button type="button" class="tool-chip primary-tool-chip" id="readerHighlightPenBtn" title="Thekso fjalë ose fjali duke rrëshqitur gishtin direkt mbi PDF">
+        <span>🖍 Thekso</span>
+      </button>
+      <button type="button" class="tool-chip primary-tool-chip" id="readerEditTextBtn" title="Edito direkt mbi PDF ose tekstin e faqes">
+        <span>✎ Edito</span>
+      </button>
+      <button type="button" class="tool-chip primary-tool-chip" id="readerPdfThemeBtn" title="Ndrysho ngjyrën e faqes PDF (Dritë / Sepia / Natë)">
+        <span>☀ Dritë</span>
+      </button>
+      <button type="button" class="tool-chip primary-tool-chip" id="readerImmersiveBtn" title="Lexim Fullscreen (100% ekran)">
+        <span>⛶ Ekran</span>
+      </button>
+      <button type="button" class="tool-chip mobile-more-chip" id="readerMoreToolsBtn" title="Të gjitha mjetet e leximit">
+        <span>⋯ Mjete</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerAddNoteBtn" title="Shto shënim / nënvizim në këtë faqe">
+        <span>+ Shënim</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerScrollModeBtn" title="Scroll i vazhdueshëm vertikal">
+        <span>Scroll</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerAutoCropBtn" title="Hiq automatikisht margjinat e bardha të PDF-së">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
+        <span>Hiq margjinat</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerSpreadBtn" title="Ndaj faqet e dyfishta (Majtas / Djathtas)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
+        <span>2-Faqe</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerThumbnailsBtn" title="Shfaq të gjitha faqet në miniaturë">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+        <span>Miniatura</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerTtsBtn" title="Lexo me zë (Audio Reader)">
+        <span>🔊 Dëgjo</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerTtsSpeedBtn" title="Shpejtësia e leximit me zë" hidden>
+        <span>1x</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerTimerBtn" title="Timer leximi (klik: nis/pauzë, klik i djathtë: ndrysho minutat)">
+        <span>⏱ 20:00</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip active" id="readerTapZonesBtn" title="Gjestet me 1 dorë: trokit majtas/djathtas për faqe, në mes për Fullscreen">
+        <span>👆 Tap</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerOcrBtn" title="Nxirr tekstin nga PDF i skanuar (OCR)">
+        <span>OCR</span>
+      </button>
+      <button type="button" class="tool-chip desktop-only-chip" id="readerSplitToggleBtn" title="Krahaso 2 libra krah për krah">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h8a2 2 0 0 1 2 2v14a2 2 0 0 0-2-2H2z"/><path d="M22 4h-8a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h8z"/></svg>
+        <span>Krahaso 2</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerAddFlashcardBtn" title="Krijo kartelë studimi nga kjo faqe">
+        <span>+ Kartelë</span>
+      </button>
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerQuoteCardBtn" title="Krijo imazh citati për Share">
+        <span>Citat</span>
+      </button>
+    </div>
+
+    <!-- In-Book Search Bar (collapsible) -->
+    <div class="reader-search-bar" id="readerSearchBar" hidden>
+      <div class="reader-search-input-wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input type="search" id="inBookSearchInput" placeholder="Kërko brenda këtij libri..." autocomplete="off" />
+        <button type="button" class="voice-btn inbook-voice" id="inBookVoiceSearchBtn" title="Kërko me zë" aria-label="Kërko me zë" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        </button>
+        <span class="match-counter" id="inBookMatchCounter"></span>
+      </div>
+      <div class="reader-search-nav">
+        <button type="button" class="btn-reader-sm" id="inBookPrevMatchBtn" title="Rezultati i mëparshëm" aria-label="I mëparshmi">&uarr;</button>
+        <button type="button" class="btn-reader-sm" id="inBookNextMatchBtn" title="Rezultati tjetër" aria-label="Tjetri">&darr;</button>
+        <button type="button" class="btn-reader-sm" id="inBookShowListBtn" title="Shfaq listën e rezultateve">Lista</button>
+        <button type="button" class="btn-reader-sm" id="inBookCloseSearchBtn" aria-label="Mbyll kërkimin">&times;</button>
+      </div>
+    </div>
+
+    <!-- 1-Finger Native-Style PDF Marker / Highlighter Bar (ZERO Android OS Copy/Share Overlap!) -->
+    <div class="pdf-marker-toolbar" id="pdfMarkerToolbar" hidden>
+      <div class="pdf-marker-group">
+        <span class="pdf-marker-label">🖍 Theksuesi:</span>
+        <div class="sel-colors">
+          <button type="button" class="hl-dot yellow active" data-marker-color="yellow" title="E verdhë"></button>
+          <button type="button" class="hl-dot green" data-marker-color="green" title="Jeshile"></button>
+          <button type="button" class="hl-dot pink" data-marker-color="pink" title="Rozë"></button>
+          <button type="button" class="hl-dot blue" data-marker-color="blue" title="Blu"></button>
+          <button type="button" class="hl-dot orange" data-marker-color="orange" title="Portokalli"></button>
+          <button type="button" class="hl-dot purple" data-marker-color="purple" title="Vjollcë"></button>
+          <label class="hl-dot hl-dot-custom" id="pdfMarkerCustomColorWrap" title="Zgjidh çdo ngjyrë tjetër">
+            <input type="color" id="pdfMarkerCustomColor" value="#f97316" aria-label="Zgjidh ngjyrë tjetër" />
+          </label>
+        </div>
+        <span class="pdf-marker-hint">Rrëshqit gishtin mbi fjalët</span>
+      </div>
+      <div class="pdf-marker-group">
+        <button type="button" class="btn-reader-sm" id="pdfMarkerEraserBtn" title="Prek ose rrëshqit mbi një theksim për ta hequr dhe kthyer siç ishte">🧹 Hiq</button>
+        <button type="button" class="btn-reader-sm" id="pdfMarkerUndoBtn" title="Kthe mbrapa veprimin e fundit të theksimit" disabled>↩ Kthe</button>
+        <button type="button" class="btn-reader-sm" id="pdfMarkerCloseBtn">Mbyll</button>
+      </div>
+    </div>
+
+    <!-- Direct-on-PDF Visual Editor Toolbar (collapsible) -->
+    <div class="pdf-edit-toolbar" id="pdfEditToolbar" hidden>
+      <div class="pdf-edit-group">
+        <button type="button" class="btn-reader-sm active" id="pdfEditModeReplaceBtn" title="Edito direkt gjithë faqen PDF — kliko kudo mbi tekst">✎ Edito faqen</button>
+        <button type="button" class="btn-reader-sm" id="pdfEditModeMoveBtn" title="Zvarrit çdo tekst ose zgjidh çdo imazh/zonë për t'ia ndryshuar vendin">✥ Lëviz</button>
+        <button type="button" class="btn-reader-sm" id="pdfEditModeAddBtn" title="Kliko kudo mbi faqen PDF për të shtuar tekst të ri">+ Shto tekst</button>
+        <select id="pdfEditFontSelect" class="reader-font-select" aria-label="Fonti PDF">
+          <option value="auto">Origjinali (Auto)</option>
+          <option value="sans">Sans (Unicode)</option>
+          <option value="sans-bold">Sans Bold (Unicode)</option>
+          <option value="serif">Serif (Unicode)</option>
+          <option value="mono">Mono (Unicode)</option>
+        </select>
+        <button type="button" class="btn-reader-sm" id="pdfEditAddFontBtn" title="Instalo font të ri (.ttf / .otf)">+ Font</button>
+        <input type="file" id="pdfCustomFontInput" accept=".ttf,.otf" hidden />
+        <div class="pdf-size-stepper">
+          <button type="button" class="btn-reader-sm" id="pdfEditSizeDecBtn" title="Zvogëlo shkronjën/tekstin e selektuar">A-</button>
+          <input type="number" id="pdfEditSizeInput" class="pdf-edit-size-input" min="6" max="72" step="0.5" value="14" title="Madhësia e shkrimit (pt) — funksionon edhe për 1 shkronjë të selektuar" aria-label="Madhësia" />
+          <button type="button" class="btn-reader-sm" id="pdfEditSizeIncBtn" title="Zmadho shkronjën/tekstin e selektuar">A+</button>
+        </div>
+        <select id="pdfEditColorSelect" class="reader-font-select" aria-label="Ngjyra e shkrimit">
+          <option value="auto">Ngjyra origjinale</option>
+          <option value="#141414">E zezë</option>
+          <option value="#1d4ed8">Blu</option>
+          <option value="#b91c1c">E kuqe</option>
+          <option value="#15803d">Jeshile</option>
+        </select>
+      </div>
+      <div class="pdf-edit-group">
+        <span class="pdf-edit-badge" id="pdfEditPatchCount">Kliko mbi tekst</span>
+        <button type="button" class="btn-reader-sm" id="pdfEditUndoBtn" disabled title="Zhbëj ndryshimin e fundit">↩ Undo</button>
+        <button type="button" class="btn-reader-sm" id="pdfEditDownloadBtn" title="Shkarko skedarin PDF">⬇ Shkarko PDF</button>
+        <button type="button" class="btn-reader-sm" id="pdfEditCancelBtn">Anulo</button>
+        <button type="button" class="btn btn-primary btn-sm" id="pdfEditSaveBtn" disabled>Ruaj në PDF</button>
+      </div>
+    </div>
+
+    <!-- Reader Body (Primary Stage + Optional Split-Screen Pane + Drawer) -->
+    <div class="reader-body">
+      <div class="reader-stage" id="readerStage">
+        <div class="reader-loading" id="readerLoading" hidden>
+          <div class="spinner"></div>
+          <p id="readerLoadingText">Duke hapur librin...</p>
+        </div>
+
+        <!-- PDF Canvas Container (Single Page) -->
+        <div class="pdf-viewport-wrap" id="pdfViewportWrap" data-pdf-theme="normal">
+          <div class="pdf-page-frame" id="pdfPageFrame">
+            <canvas id="pdfCanvas"></canvas>
+            <div class="pdf-highlight-layer" id="pdfHighlightLayer"></div>
+            <div class="pdf-text-layer" id="pdfTextLayer" aria-label="Teksti i selektueshëm i faqes"></div>
+            <div class="pdf-marker-layer" id="pdfMarkerLayer" hidden aria-label="Theksimi me gisht mbi PDF"></div>
+            <div class="pdf-direct-edit-layer" id="pdfDirectEditLayer" hidden></div>
+          </div>
+        </div>
+
+        <!-- Subtle Tap-Zone Edge Feedback Indicators -->
+        <div class="tap-zone-flash left" id="tapFlashLeft" aria-hidden="true">&lsaquo;</div>
+        <div class="tap-zone-flash right" id="tapFlashRight" aria-hidden="true">&rsaquo;</div>
+
+        <!-- Continuous Vertical Scroll Container (PDF) -->
+        <div class="continuous-scroll-wrap" id="continuousScrollWrap" data-pdf-theme="normal" hidden></div>
+
+        <!-- Mobile Text Reader Container -->
+        <article class="text-reader-wrap" id="textReaderWrap" data-reader-theme="light" hidden>
+          <div class="text-reader-toolbar">
+            <div class="font-size-controls">
+              <button type="button" class="btn-reader-sm" id="textFontDecBtn" aria-label="Zvogëlo shkrimin">A-</button>
+              <span id="textFontSizeLabel">18px</span>
+              <button type="button" class="btn-reader-sm" id="textFontIncBtn" aria-label="Zmadho shkrimin">A+</button>
+              <select id="textFontFamilySelect" class="reader-font-select" aria-label="Lloji i shkrimit">
+                <option value="serif">Klasik (Serif)</option>
+                <option value="sans">Modern (Sans)</option>
+                <option value="mono">Mono</option>
+              </select>
+              <button type="button" class="btn-reader-sm bionic-toggle-btn" id="textBionicBtn" title="Bionic Reading — Thekson fillimin e fjalëve për lexim më të shpejtë"><strong>Bi</strong>onic</button>
+              <button type="button" class="btn-reader-sm" id="textEditPageBtn" title="Edito tekstin e kësaj faqeje">✎ Edito</button>
+            </div>
+            <div class="reader-theme-dots" role="group" aria-label="Tema e tekstit">
+              <button type="button" class="theme-dot light active" data-rtheme="light" title="Dritë"></button>
+              <button type="button" class="theme-dot sepia" data-rtheme="sepia" title="Sepia"></button>
+              <button type="button" class="theme-dot dark" data-rtheme="dark" title="Natë"></button>
+            </div>
+          </div>
+          <div class="text-reader-page-header" id="textReaderPageBadge">Faqja 1</div>
+          <div class="text-reader-content" id="textReaderContent"></div>
+
+          <!-- Inline Page Text Editor (Edit text inside the book + Find & Replace) -->
+          <div class="page-text-editor" id="pageTextEditorWrap" hidden>
+            <div class="page-editor-bar">
+              <div class="page-editor-meta">
+                <strong id="pageEditorHeading">Edito Faqen 1</strong>
+                <span class="muted-sm" id="pageEditorWordCount">0 fjalë</span>
+              </div>
+              <div class="page-editor-actions">
+                <button type="button" class="btn-reader-sm" id="toggleFindReplaceBtn">Gjej & Zëvendëso</button>
+                <button type="button" class="btn-reader-sm" id="restoreOriginalTextBtn" hidden title="Kthe tekstin origjinal të kësaj faqeje">↩ Origjinali</button>
+                <button type="button" class="btn-reader-sm" id="cancelPageEditBtn">Anulo</button>
+                <button type="button" class="btn btn-primary btn-sm" id="savePageEditBtn">Ruaj tekstin</button>
+              </div>
+            </div>
+
+            <div class="find-replace-bar" id="findReplaceBar" hidden>
+              <input type="text" id="editorFindInput" placeholder="Gjej fjalën..." autocomplete="off" />
+              <input type="text" id="editorReplaceInput" placeholder="Zëvendëso me..." autocomplete="off" />
+              <button type="button" class="btn-reader-sm" id="replaceInPageBtn">Në këtë faqe</button>
+              <button type="button" class="btn-reader-sm" id="replaceInBookBtn">Në gjithë librin</button>
+            </div>
+
+            <textarea
+              id="pageTextEditorInput"
+              class="page-editor-textarea"
+              spellcheck="false"
+              placeholder="Shkruaj ose ndrysho tekstin e kësaj faqeje..."
+            ></textarea>
+          </div>
+        </article>
+
+        <!-- Back-Jump Floating Pill (↩ Kthehu te fq. X) -->
+        <button type="button" class="back-jump-pill" id="backJumpPill" hidden>&larrhk; Kthehu te fq. 1</button>
+
+        <!-- Immersive Exit Floating Pill -->
+        <button type="button" class="immersive-exit-pill" id="immersiveExitPill" hidden>Dil nga Fullscreen</button>
+
+        <!-- Native-style Mobile Pinch / Double-Tap Zoom Indicator Pill -->
+        <div class="zoom-hud-pill" id="readerZoomHudPill" hidden>100%</div>
+
+        <!-- Native-App Selection & Highlight Action Bar (bottom-docked on mobile — zero OS popup overlap!) -->
+        <div class="selection-popover" id="textSelectionPopover" hidden>
+          <div class="sel-snippet-row" id="selSnippetRow" hidden>
+            <span class="sel-snippet-text" id="selSnippetText"></span>
+            <button type="button" class="sel-close-btn" id="selClosePopoverBtn" aria-label="Mbyll">&times;</button>
+          </div>
+          <div class="sel-actions-row">
+            <div class="sel-colors">
+              <button type="button" class="hl-dot yellow" data-hl-color="yellow" title="Nënvizo me të verdhë"></button>
+              <button type="button" class="hl-dot green" data-hl-color="green" title="Nënvizo me jeshile"></button>
+              <button type="button" class="hl-dot pink" data-hl-color="pink" title="Nënvizo me rozë"></button>
+              <button type="button" class="hl-dot blue" data-hl-color="blue" title="Nënvizo me blu"></button>
+              <button type="button" class="hl-dot orange" data-hl-color="orange" title="Nënvizo me portokalli"></button>
+              <button type="button" class="hl-dot purple" data-hl-color="purple" title="Nënvizo me vjollcë"></button>
+              <label class="hl-dot hl-dot-custom" id="selCustomColorWrap" title="Zgjidh çdo ngjyrë tjetër">
+                <input type="color" id="selCustomColor" value="#f97316" aria-label="Zgjidh ngjyrë tjetër" />
+              </label>
+            </div>
+            <button type="button" id="selCopyBtn">Kopjo</button>
+            <button type="button" id="selAddNoteBtn">✎ Shënim</button>
+            <button type="button" id="selCreateQuoteBtn" hidden>Citat</button>
+            <button type="button" id="selCreateFlashcardBtn" hidden>+ Kartelë</button>
+            <button type="button" id="selDeleteHighlightBtn" class="sel-del-btn" hidden title="Hiq këtë theksim dhe ktheje siç ishte">↩ Kthe</button>
+          </div>
+        </div>
+
+        <!-- Page Thumbnails Grid Overlay -->
+        <div class="thumbnails-overlay" id="thumbnailsOverlay" hidden>
+          <div class="thumbnails-header">
+            <h3>Miniaturat e faqeve</h3>
+            <button type="button" class="btn-reader-sm" id="closeThumbnailsBtn">&times; Mbyll</button>
+          </div>
+          <div class="thumbnails-grid" id="thumbnailsGrid"></div>
+        </div>
+      </div>
+
+      <!-- Secondary Split-Screen Comparison Pane (Desktop) -->
+      <section class="split-reader-pane" id="splitReaderPane" hidden>
+        <div class="split-pane-header">
+          <select id="splitBookSelect" aria-label="Zgjidh librin e dytë për krahasim"></select>
+          <div class="split-pane-nav">
+            <button type="button" class="btn-reader-sm" id="splitPrevPageBtn" aria-label="Faqja e mëparshme">&lsaquo;</button>
+            <span id="splitPageLabel" class="split-page-lbl">Fq 1/1</span>
+            <button type="button" class="btn-reader-sm" id="splitNextPageBtn" aria-label="Faqja tjetër">&rsaquo;</button>
+            <button type="button" class="btn-reader-sm" id="closeSplitReaderBtn" title="Mbyll krahasimin">&times;</button>
+          </div>
+        </div>
+        <div class="split-reader-stage" id="splitReaderStage">
+          <div class="reader-loading" id="splitReaderLoading" hidden><div class="spinner"></div></div>
+          <div class="pdf-viewport-wrap">
+            <div class="pdf-page-frame">
+              <canvas id="splitPdfCanvas"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Side / Slide-over Drawer for TOC, Matches, Notes/Highlights, Bookmarks & Flashcards -->
+      <aside class="reader-drawer" id="readerDrawer" hidden>
+        <div class="drawer-header">
+          <div class="drawer-tabs">
+            <button type="button" class="drawer-tab" data-drawer-tab="toc">Kapitujt</button>
+            <button type="button" class="drawer-tab active" data-drawer-tab="matches">Rezultate (<span id="drawerMatchCount">0</span>)</button>
+            <button type="button" class="drawer-tab" data-drawer-tab="notes">Shënime (<span id="drawerNotesCount">0</span>)</button>
+            <button type="button" class="drawer-tab" data-drawer-tab="bookmarks">Faqerojtës (<span id="drawerBookmarkCount">0</span>)</button>
+            <button type="button" class="drawer-tab" data-drawer-tab="flashcards" hidden>Kartela (<span id="drawerFlashcardCount">0</span>)</button>
+          </div>
+          <button type="button" class="btn-reader-sm" id="closeDrawerBtn" aria-label="Mbyll panelin">&times;</button>
+        </div>
+        <div class="drawer-content" id="drawerTocTab" hidden></div>
+        <div class="drawer-content" id="drawerMatchesTab"></div>
+        <div class="drawer-content" id="drawerNotesTab" hidden></div>
+        <div class="drawer-content" id="drawerBookmarksTab" hidden></div>
+        <div class="drawer-content" id="drawerFlashcardsTab" hidden></div>
+      </aside>
+    </div>
+
+    <!-- Bottom Reader Controls + Search Heatmap -->
+    <footer class="reader-footer">
+      <div class="reader-nav-group">
+        <button type="button" class="btn-reader-nav" id="readerPrevPageBtn" aria-label="Faqja e mëparshme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+
+        <div class="page-jump-wrap">
+          <input type="number" id="readerPageInput" min="1" value="1" aria-label="Numri i faqes" />
+          <span>/ <span id="readerTotalPages">1</span></span>
+        </div>
+
+        <button type="button" class="btn-reader-nav" id="readerNextPageBtn" aria-label="Faqja tjetër">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+
+      <div class="reader-scrubber-wrap">
+        <div class="heatmap-track" id="readerHeatmapTrack" aria-hidden="true"></div>
+        <input type="range" id="readerPageSlider" min="1" max="1" value="1" aria-label="Shko te faqja" />
+      </div>
+
+      <button type="button" class="btn-reader-sm reader-footer-notes-btn" id="readerPreviewNotesBtn" title="Shiko shënimet dhe si duket faqja PDF e librit">
+        <span>📖 Shënime</span>
+      </button>
+
+      <div class="reader-zoom-group" id="readerZoomGroup">
+        <button type="button" class="btn-reader-sm" id="readerZoomOutBtn" aria-label="Zvogëlo">&minus;</button>
+        <button type="button" class="btn-reader-sm zoom-pct-btn" id="readerZoomFitBtn" title="Përshtat me gjerësinë">100%</button>
+        <button type="button" class="btn-reader-sm" id="readerZoomInBtn" aria-label="Zmadho">+</button>
+      </div>
+    </footer>
+
+    <!-- Modern Mobile Bottom Sheet for Secondary Reader Tools -->
+    <div id="readerMoreToolsSheet" class="reader-sheet-backdrop" hidden>
+      <div class="reader-more-sheet" role="dialog" aria-label="Mjetet e leximit">
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <strong>Mjetet e leximit</strong>
+          <button type="button" class="btn-reader-sm" id="closeMoreToolsSheetBtn" aria-label="Mbyll">&times;</button>
+        </div>
+        <div class="sheet-tools-grid">
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerAddNoteBtn"><span>📝</span><small>+ Shënim</small></button>
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerScrollModeBtn"><span>↕</span><small>Scroll</small></button>
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerAutoCropBtn"><span>✂</span><small>Hiq margjinat</small></button>
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerSpreadBtn"><span>📖</span><small>2-Faqe</small></button>
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerThumbnailsBtn"><span>▦</span><small>Miniatura</small></button>
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerTtsBtn"><span>🔊</span><small>Dëgjo me zë</small></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Notes & Classic Book-Page PDF Summary Preview Modal -->
+    <div id="notesPreviewModal" class="modal-backdrop notes-preview-backdrop" hidden>
+      <div class="modal-card notes-preview-card" role="dialog" aria-modal="true" aria-label="Pamja e shënimeve të librit">
+        <div class="notes-preview-header">
+          <div class="notes-preview-title-wrap">
+            <h3 id="notesPreviewTitle">Shënimet e librit</h3>
+            <span class="muted-sm" id="notesPreviewMeta">0 shënime</span>
+          </div>
+          <div class="notes-preview-tabs" role="tablist">
+            <button type="button" class="notes-preview-tab active" id="notesPreviewTabPdf" data-preview-tab="pdf" role="tab" aria-selected="true">📖 Si duket (PDF)</button>
+            <button type="button" class="notes-preview-tab" id="notesPreviewTabList" data-preview-tab="list" role="tab" aria-selected="false">📝 Lista</button>
+          </div>
+          <button type="button" class="btn-reader-sm" id="closeNotesPreviewBtn" aria-label="Mbyll">&times;</button>
+        </div>
+
+        <div class="notes-preview-body" id="notesPreviewBody">
+          <div class="notes-preview-pdf-stage" id="notesPreviewPdfStage"></div>
+          <div class="notes-preview-list-stage" id="notesPreviewListStage" hidden></div>
+        </div>
+
+        <div class="notes-preview-footer">
+          <button type="button" class="btn btn-primary btn-sm" id="notesPreviewDownloadPdfBtn">📄 Shkarko PDF</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="notesPreviewAppendPdfBtn">📎 Shto në fund të PDF</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="notesPreviewCloseFooterBtn">Mbyll</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PRE-UPLOAD BOOK NAMING MODAL -->
+  <div id="uploadNameModal" class="modal-backdrop" hidden>
+    <div class="modal-card upload-name-card">
+      <div class="modal-header">
+        <h3 id="uploadNameModalHeading">Emërto librin</h3>
+        <button type="button" class="btn-reader-sm" id="closeUploadNameBtn" aria-label="Anulo">&times;</button>
+      </div>
+      <div class="upload-name-preview">
+        <div class="upload-name-cover" id="uploadNameCover"></div>
+        <div class="upload-name-filemeta">
+          <strong id="uploadNameFileName">liber.pdf</strong>
+          <span class="muted-sm" id="uploadNameFileStats">0 faqe • 0 KB</span>
+        </div>
+      </div>
+      <form id="uploadNameForm" class="settings-form">
+        <div class="form-group">
+          <label for="uploadNameTitleInput">Emri i librit</label>
+          <input type="text" id="uploadNameTitleInput" placeholder="Shkruaj emrin e librit..." required autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label for="uploadNameAuthorInput">Autori (opsional)</label>
+          <input type="text" id="uploadNameAuthorInput" placeholder="p.sh. Ismail Kadare" autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label for="uploadNameTagsInput">Kategori (opsionale, ndarë me presje)</label>
+          <input type="text" id="uploadNameTagsInput" placeholder="p.sh. Histori, Studime" autocomplete="off" />
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary" id="confirmUploadNameBtn">Ruaj & Ngarko</button>
+          <button type="button" class="btn btn-secondary" id="autoNameRemainingBtn" hidden>Auto për të tjerët</button>
+          <button type="button" class="btn btn-ghost" id="cancelUploadNameBtn">Anulo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- UPLOAD PROGRESS MODAL -->
+  <div id="uploadModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h3 id="uploadModalTitle">Duke ngarkuar librin...</h3>
+      <p class="muted-sm" id="uploadModalFile">skedari.pdf</p>
+      <div class="progress-track">
+        <div class="progress-fill" id="uploadProgressFill" style="width: 0%"></div>
+      </div>
+      <div class="progress-meta">
+        <span id="uploadProgressStage">Duke përgatitur...</span>
+        <span id="uploadProgressPct">0%</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- EDIT BOOK MODAL (with Reading Status & Favorite) -->
+  <div id="editBookModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Ndrysho të dhënat e librit</h3>
+        <button type="button" class="btn-reader-sm" id="closeEditModalBtn">&times;</button>
+      </div>
+      <form id="editBookForm" class="settings-form">
+        <input type="hidden" id="editBookId" />
+        <div class="form-group">
+          <label for="editBookTitle">Titulli</label>
+          <input type="text" id="editBookTitle" required />
+        </div>
+        <div class="form-group">
+          <label for="editBookAuthor">Autori (opsional)</label>
+          <input type="text" id="editBookAuthor" placeholder="p.sh. Ismail Kadare" />
+        </div>
+        <div class="form-group">
+          <label for="editBookTags">Kategori / Etiketa (ndarë me presje)</label>
+          <input type="text" id="editBookTags" placeholder="p.sh. Histori, Studime, Programim" />
+        </div>
+        <div class="form-group">
+          <label for="editBookStatus">Statusi i leximit</label>
+          <select id="editBookStatus" class="form-select">
+            <option value="to-read">Për të lexuar</option>
+            <option value="reading">Duke lexuar</option>
+            <option value="finished">I përfunduar</option>
+          </select>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="editBookFavorite" />
+          <span>★ Shëno si libër të preferuar</span>
+        </label>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Ruaj ndryshimet</button>
+          <button type="button" class="btn btn-ghost" id="cancelEditBookBtn">Anulo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- FLASHCARD CREATE MODAL -->
+  <div id="flashcardCreateModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Krijo Kartelë Studimi</h3>
+        <button type="button" class="btn-reader-sm" id="closeFlashcardCreateBtn">&times;</button>
+      </div>
+      <p class="muted-sm" id="flashcardCreateMeta" style="margin-bottom: 12px;"></p>
+      <form id="flashcardCreateForm" class="settings-form">
+        <div class="form-group">
+          <label for="flashcardFrontInput">Pyetja / Koncepti (Ana e përparme)</label>
+          <textarea id="flashcardFrontInput" rows="2" placeholder="p.sh. Kur u shpall pavarësia e Shqipërisë?" required></textarea>
+        </div>
+        <div class="form-group">
+          <label for="flashcardBackInput">Përgjigjja / Përkufizimi (Ana e pasme)</label>
+          <textarea id="flashcardBackInput" rows="3" placeholder="p.sh. Më 28 Nëntor 1912 në Vlorë." required></textarea>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Ruaj kartelën</button>
+          <button type="button" class="btn btn-ghost" id="cancelFlashcardCreateBtn">Anulo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- FLASHCARD STUDY / FLIP MODAL -->
+  <div id="flashcardStudyModal" class="modal-backdrop" hidden>
+    <div class="modal-card study-modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="flashcardStudyTitle">Përsëritje e Kartelave</h3>
+          <span class="muted-sm" id="flashcardStudyProgress">1 / 1</span>
+        </div>
+        <button type="button" class="btn-reader-sm" id="closeFlashcardStudyBtn">&times;</button>
+      </div>
+
+      <div id="studyCardStage">
+        <div class="flip-card" id="studyFlipCard" title="Kliko për ta kthyer">
+          <div class="flip-card-inner">
+            <div class="flip-face flip-front">
+              <span class="flip-label">PYETJE</span>
+              <p id="studyCardFrontText"></p>
+              <span class="flip-hint">Kliko kartelën për të parë përgjigjen</span>
+            </div>
+            <div class="flip-face flip-back">
+              <span class="flip-label">PËRGJIGJE</span>
+              <p id="studyCardBackText"></p>
+              <span class="flip-hint" id="studyCardSourceMeta"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="study-controls">
+          <button type="button" class="btn btn-secondary" id="studyFlipBtn">Kthe kartelën</button>
+          <div class="study-grade-btns">
+            <button type="button" class="btn btn-ghost danger-text" id="studyRepeatBtn">Përsërit prapë</button>
+            <button type="button" class="btn btn-primary" id="studyKnownBtn">E dija ✓</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="studyDoneBox" class="study-done-box" hidden>
+        <h4>Bravo! Përsëritja përfundoi.</h4>
+        <p class="muted-sm" id="studyDoneStats"></p>
+        <button type="button" class="btn btn-primary" id="studyRestartBtn">Fillo sërish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- QUOTE CARD STUDIO MODAL -->
+  <div id="quoteCardModal" class="modal-backdrop" hidden>
+    <div class="modal-card quote-modal-card">
+      <div class="modal-header">
+        <h3>Kartë Citati për Share</h3>
+        <button type="button" class="btn-reader-sm" id="closeQuoteCardBtn">&times;</button>
+      </div>
+      <div class="quote-studio-layout">
+        <div class="quote-preview-col">
+          <canvas id="quoteCardCanvas" class="quote-preview-canvas"></canvas>
+        </div>
+        <div class="quote-controls-col">
+          <div class="form-group">
+            <label for="quoteCardTextInput">Teksti i citatit</label>
+            <textarea id="quoteCardTextInput" rows="5" placeholder="Shkruaj ose ngjit citatin e zgjedhur nga libri..."></textarea>
+          </div>
+          <div class="form-group">
+            <label>Stili i kartës</label>
+            <div class="quote-theme-picker">
+              <button type="button" class="quote-theme-btn active" data-quote-theme="cream">Letër</button>
+              <button type="button" class="quote-theme-btn" data-quote-theme="night">Natë</button>
+              <button type="button" class="quote-theme-btn" data-quote-theme="terracotta">Terrakotë</button>
+              <button type="button" class="quote-theme-btn" data-quote-theme="sage">Jeshile</button>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="button" class="btn btn-primary" id="quoteCardShareBtn">Shpërndaj (Share)</button>
+            <button type="button" class="btn btn-secondary" id="quoteCardDownloadBtn">Shkarko PNG</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- NOTE / HIGHLIGHT MODAL -->
+  <div id="noteModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Shto Nënvizim / Shënim</h3>
+        <button type="button" class="btn-reader-sm" id="closeNoteModalBtn">&times;</button>
+      </div>
+      <p class="muted-sm" id="noteModalMeta" style="margin-bottom: 12px;"></p>
+      <form id="noteForm" class="settings-form">
+        <div class="form-group">
+          <label for="noteQuoteInput">Citati / Teksti (opsional)</label>
+          <textarea id="noteQuoteInput" rows="2" placeholder="Fjalia e nënvizuar nga faqja..."></textarea>
+        </div>
+        <div class="form-group">
+          <label for="noteCommentInput">Shënimi yt</label>
+          <textarea id="noteCommentInput" rows="3" placeholder="Shkruaj mendimin ose komentin tënd..."></textarea>
+        </div>
+        <div class="form-group">
+          <label>Ngjyra e nënvizimit</label>
+          <div class="note-color-picker">
+            <button type="button" class="hl-dot yellow active" data-note-color="yellow" aria-label="E verdhë"></button>
+            <button type="button" class="hl-dot green" data-note-color="green" aria-label="Jeshile"></button>
+            <button type="button" class="hl-dot pink" data-note-color="pink" aria-label="Rozë"></button>
+            <button type="button" class="hl-dot blue" data-note-color="blue" aria-label="Blu"></button>
+            <button type="button" class="hl-dot orange" data-note-color="orange" aria-label="Portokalli"></button>
+            <button type="button" class="hl-dot purple" data-note-color="purple" aria-label="Vjollcë"></button>
+            <label class="hl-dot hl-dot-custom" id="noteCustomColorWrap" title="Zgjidh çdo ngjyrë tjetër">
+              <input type="color" id="noteCustomColor" value="#f97316" aria-label="Zgjidh ngjyrë tjetër" />
+            </label>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Ruaj shënimin</button>
+          <button type="button" class="btn btn-ghost" id="cancelNoteModalBtn">Anulo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- OCR MODAL FOR SCANNED PDFs -->
+  <div id="ocrModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Nxirr tekstin nga skanimi (OCR)</h3>
+        <button type="button" class="btn-reader-sm" id="closeOcrModalBtn">&times;</button>
+      </div>
+      <p class="muted-sm" style="margin-bottom: 14px;">Për librat PDF që janë foto/skanim, motori OCR e lexon imazhin dhe e bën tekstin të kërkueshëm përgjithmonë.</p>
+      <div id="ocrSetupBox" class="settings-form">
+        <div class="form-group">
+          <label for="ocrLangSelect">Gjuha e librit</label>
+          <select id="ocrLangSelect" class="form-select">
+            <option value="sqi+eng">Shqip + Anglisht (rekomanduar)</option>
+            <option value="sqi">Vetëm Shqip</option>
+            <option value="eng">Vetëm Anglisht</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="ocrScopeSelect">Cilat faqe të skanohen?</label>
+          <select id="ocrScopeSelect" class="form-select">
+            <option value="current">Vetëm faqja aktuale (shpejt ~3 sek)</option>
+            <option value="all">Të gjitha faqet e librit</option>
+          </select>
+        </div>
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary" id="startOcrBtn">Fillo OCR tani</button>
+          <button type="button" class="btn btn-ghost" id="cancelOcrBtn">Anulo</button>
+        </div>
+      </div>
+      <div id="ocrProgressBox" hidden>
+        <div class="progress-track">
+          <div class="progress-fill" id="ocrProgressFill" style="width: 0%"></div>
+        </div>
+        <div class="progress-meta">
+          <span id="ocrProgressStage">Duke përgatitur OCR...</span>
+          <span id="ocrProgressPct">0%</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drag & Drop Global Overlay -->
+  <div id="globalDropOverlay" class="global-drop-overlay" hidden>
+    <div class="global-drop-box">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      <span>Lësho skedarin PDF këtu për ta shtuar në bibliotekë</span>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js?v=39"></script>
+</body>
+</html>

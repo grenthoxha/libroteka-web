@@ -1,0 +1,3277 @@
+/**
+ * Direct-on-PDF Whole-Page Visual Editor with Drag-to-Move & Universal Font Engine (100% Offline-Ready)
+ *  - Whole-Page Instant Editing:
+ *      Opens ALL paragraphs & standalone text elements on the current page at once in-place!
+ *      Paragraphs flow naturally as multi-line editable blocks while headings, mixed-size lines,
+ *      labels, table cells & footnotes remain clean standalone blocks.
+ *      Untouched blocks stay 100% transparent over the original PDF canvas so originality is never disturbed.
+ *  - Drag-to-Move Anything Inside the PDF (Mouse & Touch):
+ *      1. Move ANY text block / paragraph / heading / added text smoothly via its drag handle or Move mode.
+ *      2. Move ANY image / graphic / logo / diagram by dragging a selection box in Move mode (lifts a crisp
+ *         full-DPR PNG cutout, clears original spot with exact sampled background color, and drops anywhere!).
+ *  - Single-Letter / Partial-Selection Styling:
+ *      Select even 1 single letter inside any block to change ONLY its size (A-/A+ or numeric input),
+ *      color, or font while preserving the rest of the line/paragraph untouched.
+ *  - Original-Preserving 3-Tier Universal Font Engine:
+ *      1. Pixel-samples exact original background RGB, ink RGB, and printed ink height from #pdfCanvas.
+ *      2. Dual width + ink-height calibration prevents substituted fonts from ever rendering oversized.
+ *      3. Original PDF font -> PDF StandardFonts (full Albanian ë/Ë/ç/Ç) -> DejaVu Unicode TTF
+ *         -> Automatic 3x HiDPI Canvas PNG fallback (Emoji/CJK) -> Custom + Font (.ttf/.otf) in IndexedDB.
+ */
+
+import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
+import { storage } from './storage.js?v=23';
+
+const BUILTIN_FONTS = {
+  sans: {
+    label: 'Sans (Unicode)',
+    url: './vendor/fonts/DejaVuSans.ttf',
+    cssFamily: '"LibrotekaDejaVuSans", Helvetica, Arial, sans-serif',
+    cssWeight: '400',
+    stdFallback: 'Helvetica',
+  },
+  'sans-bold': {
+    label: 'Sans Bold (Unicode)',
+    url: './vendor/fonts/DejaVuSans-Bold.ttf',
+    cssFamily: '"LibrotekaDejaVuSansBold", Helvetica, Arial, sans-serif',
+    cssWeight: '700',
+    stdFallback: 'HelveticaBold',
+  },
+  serif: {
+    label: 'Serif (Unicode)',
+    url: './vendor/fonts/DejaVuSerif.ttf',
+    cssFamily: '"LibrotekaDejaVuSerif", Georgia, "Times New Roman", serif',
+    cssWeight: '400',
+    stdFallback: 'TimesRoman',
+  },
+  mono: {
+    label: 'Mono (Unicode)',
+    url: './vendor/fonts/DejaVuSansMono.ttf',
+    cssFamily: '"LibrotekaDejaVuMono", "Courier New", Courier, monospace',
+    cssWeight: '400',
+    stdFallback: 'Courier',
+  },
+};
+
+let pdfLibPromise = null;
+let fontkitPromise = null;
+const fontBytesCache = new Map();
+const cssLoadedFonts = new Set();
+
+function loadScriptOnce(src, globalCheck) {
+  if (globalCheck()) return Promise.resolve(globalCheck());
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => resolve(globalCheck());
+    s.onerror = () => reject(new Error(`Nuk u ngarkua moduli: ${src}`));
+    document.head.appendChild(s);
+  });
+}
+
+function ensurePdfLibAndFontkit() {
+  if (!pdfLibPromise) {
+    pdfLibPromise = loadScriptOnce('./vendor/pdf-lib.min.js', () => window.PDFLib);
+  }
+  if (!fontkitPromise) {
+    fontkitPromise = loadScriptOnce('./vendor/fontkit.umd.min.js', () => window.fontkit);
+  }
+  return Promise.all([pdfLibPromise, fontkitPromise]).then(([PDFLib, fontkit]) => ({
+    PDFLib,
+    fontkit,
+  }));
+}
+
+async function fetchBuiltinFontBytes(key) {
+  if (fontBytesCache.has(key)) return fontBytesCache.get(key);
+  const spec = BUILTIN_FONTS[key] || BUILTIN_FONTS.sans;
+  const res = await fetch(spec.url);
+  if (!res.ok) throw new Error(`Fonti ${spec.label} nuk u gjet (${res.status}).`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  fontBytesCache.set(key, bytes);
+  return bytes;
+}
+
+async function registerCssFontFace(faceName, bytes, descriptors = {}) {
+  if (cssLoadedFonts.has(faceName) || typeof FontFace === 'undefined') return true;
+  try {
+    const ff = new FontFace(faceName, bytes.slice().buffer, descriptors);
+    await ff.load();
+    document.fonts.add(ff);
+    cssLoadedFonts.add(faceName);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rgb255ToHex(r, g, b) {
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((v) => v.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function hexToRgb01(hex) {
+  const clean = (hex || '#141414').replace('#', '');
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return {
+    r: Number.isFinite(r) ? r : 0.08,
+    g: Number.isFinite(g) ? g : 0.08,
+    b: Number.isFinite(b) ? b : 0.08,
+  };
+}
+
+function medianOf(arr) {
+  if (!arr.length) return 0;
+  const sorted = [...arr].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+/**
+ * Sample the exact original background color (perimeter around the box),
+ * ink color (highest-contrast pixels inside), and true printed ink ascent above baseline.
+ */
+function sampleLineMetricsFromCanvas(
+  canvas,
+  cssLeft,
+  cssTop,
+  cssWidth,
+  cssHeight,
+  cssBaselineY,
+  displayW,
+  displayH,
+  viewportScale = 1
+) {
+  const fallback = { bgHex: '#ffffff', inkHex: '#141414', visualAscentPdf: 0 };
+  if (!canvas || !canvas.width || !canvas.height || !displayW || !displayH) return fallback;
+
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return fallback;
+
+    const sx = canvas.width / displayW;
+    const sy = canvas.height / displayH;
+    const padX = Math.max(3, Math.round(3 * sx));
+    const padY = Math.max(3, Math.round(3 * sy));
+
+    const ix0 = Math.max(0, Math.floor(cssLeft * sx));
+    const iy0 = Math.max(0, Math.floor(cssTop * sy));
+    const iw = Math.max(2, Math.ceil(cssWidth * sx));
+    const ih = Math.max(2, Math.ceil(cssHeight * sy));
+
+    const rx0 = Math.max(0, ix0 - padX);
+    const ry0 = Math.max(0, iy0 - padY);
+    const rx1 = Math.min(canvas.width, ix0 + iw + padX);
+    const ry1 = Math.min(canvas.height, iy0 + ih + padY);
+    const rw = rx1 - rx0;
+    const rh = ry1 - ry0;
+    if (rw < 2 || rh < 2) return fallback;
+
+    const data = ctx.getImageData(rx0, ry0, rw, rh).data;
+    const bgR = [];
+    const bgG = [];
+    const bgB = [];
+
+    for (let y = 0; y < rh; y++) {
+      for (let x = 0; x < rw; x++) {
+        const isBorder = y < 2 || y >= rh - 2 || x < 2 || x >= rw - 2;
+        if (!isBorder) continue;
+        const idx = (y * rw + x) * 4;
+        if (data[idx + 3] < 200) continue;
+        bgR.push(data[idx]);
+        bgG.push(data[idx + 1]);
+        bgB.push(data[idx + 2]);
+      }
+    }
+
+    const bR = bgR.length ? medianOf(bgR) : 255;
+    const bG = bgG.length ? medianOf(bgG) : 255;
+    const bB = bgB.length ? medianOf(bgB) : 255;
+    const bgHex = rgb255ToHex(bR, bG, bB);
+
+    const inkCandidates = [];
+    const stepX = Math.max(1, Math.floor(rw / 120));
+    const inX0 = Math.max(0, ix0 - rx0);
+    const inY0 = Math.max(0, iy0 - ry0);
+    const inX1 = Math.min(rw, inX0 + iw);
+    const inY1 = Math.min(rh, inY0 + ih);
+    let minInkY = Infinity;
+
+    for (let y = inY0; y < inY1; y++) {
+      for (let x = inX0; x < inX1; x += stepX) {
+        const idx = (y * rw + x) * 4;
+        if (data[idx + 3] < 200) continue;
+        const dr = data[idx] - bR;
+        const dg = data[idx + 1] - bG;
+        const db = data[idx + 2] - bB;
+        const dist = Math.hypot(dr, dg, db);
+        if (dist > 36) {
+          inkCandidates.push({ r: data[idx], g: data[idx + 1], b: data[idx + 2], dist });
+          if (dist > 52 && y < minInkY) {
+            minInkY = y;
+          }
+        }
+      }
+    }
+
+    let inkHex = (bR + bG + bB) / 3 < 120 ? '#f5f5f5' : '#141414';
+    if (inkCandidates.length >= 3) {
+      inkCandidates.sort((a, b) => b.dist - a.dist);
+      const topCount = Math.max(3, Math.floor(inkCandidates.length * 0.25));
+      const top = inkCandidates.slice(0, topCount);
+      inkHex = rgb255ToHex(
+        medianOf(top.map((p) => p.r)),
+        medianOf(top.map((p) => p.g)),
+        medianOf(top.map((p) => p.b))
+      );
+    }
+
+    let visualAscentPdf = 0;
+    if (Number.isFinite(minInkY) && cssBaselineY > 0 && viewportScale > 0) {
+      const topInkCss = (ry0 + minInkY) / sy;
+      const ascCss = cssBaselineY - topInkCss;
+      if (ascCss > 2 && ascCss <= cssHeight * 1.15) {
+        visualAscentPdf = Math.round((ascCss / viewportScale) * 100) / 100;
+      }
+    }
+
+    return { bgHex, inkHex, visualAscentPdf };
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Capture a crisp full-DPR PNG cutout of ANY rectangular area (image, logo, diagram, graphic)
+ * directly from #pdfCanvas so it can be moved anywhere on the PDF page!
+ */
+async function captureCanvasRegionCutout(canvas, cssLeft, cssTop, cssWidth, cssHeight, displayW, displayH) {
+  if (!canvas || !canvas.width || !canvas.height || !displayW || !displayH) return null;
+  const sx = canvas.width / displayW;
+  const sy = canvas.height / displayH;
+  const pxX = Math.max(0, Math.floor(cssLeft * sx));
+  const pxY = Math.max(0, Math.floor(cssTop * sy));
+  const pxW = Math.min(canvas.width - pxX, Math.max(4, Math.ceil(cssWidth * sx)));
+  const pxH = Math.min(canvas.height - pxY, Math.max(4, Math.ceil(cssHeight * sy)));
+  if (pxW < 4 || pxH < 4) return null;
+
+  const off = document.createElement('canvas');
+  off.width = pxW;
+  off.height = pxH;
+  const octx = off.getContext('2d');
+  octx.drawImage(canvas, pxX, pxY, pxW, pxH, 0, 0, pxW, pxH);
+
+  const dataUrl = off.toDataURL('image/png');
+  const blob = await new Promise((resolve) => off.toBlob(resolve, 'image/png'));
+  const pngBytes = new Uint8Array(await blob.arrayBuffer());
+  const sampled = sampleLineMetricsFromCanvas(canvas, cssLeft, cssTop, cssWidth, cssHeight, 0, displayW, displayH, 1);
+
+  return { pngBytes, dataUrl, bgHex: sampled.bgHex };
+}
+
+let previewMeasureCtx = null;
+function computeLivePreviewScaleFactor(text, cssFamily, cssWeight, cssStyle, nominalCssPx, targetCssWidth) {
+  if (!text || !text.trim() || !targetCssWidth || targetCssWidth < 12 || nominalCssPx < 4) return 1;
+  try {
+    if (!previewMeasureCtx) {
+      previewMeasureCtx = document.createElement('canvas').getContext('2d');
+    }
+    const stylePrefix = cssStyle === 'italic' ? 'italic ' : '';
+    previewMeasureCtx.font = `${stylePrefix}${cssWeight || '400'} ${nominalCssPx}px ${cssFamily}`;
+    const measured = previewMeasureCtx.measureText(text).width;
+    if (measured > targetCssWidth * 1.03) {
+      return Math.max(0.62, Math.min(1, targetCssWidth / measured));
+    }
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+/**
+ * Calibrate a substituted PDF font's size against BOTH the original text's advance width
+ * AND the original printed ink height sampled from #pdfCanvas so edited letters NEVER
+ * come out bigger than the original book design!
+ */
+function calibrateFontSizeToOriginal(font, patch, runSize) {
+  const refOrigSize = patch.originalFontSize || patch.pdfFontSize || runSize;
+  if (!font || !refOrigSize || refOrigSize <= 0) return runSize;
+  if (patch.hasMixedOrigSizes) {
+    const hz = patch.horizScale && patch.horizScale > 0.5 && patch.horizScale < 0.96 ? patch.horizScale : 1;
+    return hz < 1 ? Math.max(5, Math.round(runSize * hz * 100) / 100) : runSize;
+  }
+
+  let widthRatio = 1;
+  if (patch.originalText && patch.originalText.trim().length >= 2 && patch.originalWidthPdf > 4) {
+    try {
+      const measuredW = font.widthOfTextAtSize(patch.originalText, refOrigSize);
+      if (measuredW > 0) {
+        const rawW = patch.originalWidthPdf / measuredW;
+        if (rawW > 0.45 && rawW < 1.35) {
+          widthRatio = Math.max(0.58, Math.min(1.01, rawW));
+        }
+      }
+    } catch {
+      // ignore if originalText contains chars outside this font
+    }
+  }
+
+  let heightRatio = 1;
+  const hasTallChar = /[A-ZËÇ0-9bdfhklt]/.test(patch.originalText || '');
+  if (hasTallChar && patch.visualAscentPdf > 2 && typeof font.heightAtSize === 'function') {
+    try {
+      const fontCapH = font.heightAtSize(refOrigSize, { descender: false });
+      if (fontCapH > 0 && fontCapH > patch.visualAscentPdf * 1.06) {
+        const rawH = (patch.visualAscentPdf * 1.03) / fontCapH;
+        heightRatio = Math.max(0.58, Math.min(1.01, rawH));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  let horizRatio = 1;
+  if (patch.horizScale && patch.horizScale > 0.5 && patch.horizScale < 0.96) {
+    horizRatio = patch.horizScale;
+  }
+
+  const fitRatio = Math.min(widthRatio, heightRatio, horizRatio);
+  if (Math.abs(fitRatio - 1) < 0.015) return runSize;
+  return Math.max(5, Math.round(runSize * fitRatio * 100) / 100);
+}
+
+const FONT_ALIAS_TO_FONTSOURCE = {
+  timesnewroman: 'tinos',
+  timesnewromanps: 'tinos',
+  timesroman: 'tinos',
+  times: 'tinos',
+  canvatimes: 'tinos',
+  arial: 'arimo',
+  arialunicode: 'arimo',
+  helvetica: 'inter',
+  helveticaneue: 'inter',
+  calibri: 'carlito',
+  cambria: 'caladea',
+  georgia: 'gelasio',
+  garamond: 'eb-garamond',
+  adobegaramond: 'eb-garamond',
+  agaramond: 'eb-garamond',
+  minion: 'crimson-pro',
+  palatino: 'eb-garamond',
+  palatinolinotype: 'eb-garamond',
+  bookantiqua: 'eb-garamond',
+  baskerville: 'libre-baskerville',
+  caslon: 'libre-caslon-text',
+  adobecasion: 'libre-caslon-text',
+  didot: 'gfs-didot',
+  bodoni: 'bodoni-moda',
+  avenir: 'nunito-sans',
+  avenirnext: 'nunito-sans',
+  futura: 'jost',
+  glacialindifference: 'jost',
+  glacial: 'jost',
+  gotham: 'montserrat',
+  proximanova: 'montserrat',
+  canvasans: 'inter',
+  canvastudentfont: 'quicksand',
+  '29ltriwaya': 'crimson-pro',
+  riwaya: 'crimson-pro',
+  '29ltbukra': 'montserrat',
+  kollektif: 'dm-sans',
+  garet: 'poppins',
+  ttnorms: 'inter',
+  ttcommons: 'inter',
+  aileron: 'inter',
+  tanmoncheri: 'playfair-display',
+  theseasons: 'cormorant-garamond',
+  hatton: 'playfair-display',
+  lovelo: 'montserrat',
+  spartan: 'league-spartan',
+  verdana: 'open-sans',
+  tahoma: 'open-sans',
+  trebuchet: 'fira-sans',
+  centurygothic: 'questrial',
+  myriad: 'pt-sans',
+  gill: 'lato',
+  gillsans: 'lato',
+  optima: 'belleza',
+  couriernew: 'cousine',
+  courier: 'cousine',
+  consolas: 'inconsolata',
+  ebgaramond: 'eb-garamond',
+  ptserif: 'pt-serif',
+  ptsans: 'pt-sans',
+  opensans: 'open-sans',
+  notoserif: 'noto-serif',
+  notosans: 'noto-sans',
+  sourceserif: 'source-serif-4',
+  sourceserif4: 'source-serif-4',
+  sourcesans: 'source-sans-3',
+  sourcesans3: 'source-sans-3',
+  playfairdisplay: 'playfair-display',
+  librebaskerville: 'libre-baskerville',
+  cormorantgaramond: 'cormorant-garamond',
+  crimsontext: 'crimson-text',
+  crimsonpro: 'crimson-pro',
+  ibmplexserif: 'ibm-plex-serif',
+  ibmplexsans: 'ibm-plex-sans',
+  dmsans: 'dm-sans',
+  dmserifdisplay: 'dm-serif-display',
+  dmseriftext: 'dm-serif-text',
+  leaguespartan: 'league-spartan',
+  worksans: 'work-sans',
+  josefinsans: 'josefin-sans',
+  nunitosans: 'nunito-sans',
+  firasans: 'fira-sans',
+  alegreyasans: 'alegreya-sans',
+  merriweathersans: 'merriweather-sans',
+};
+
+const SERIF_NAME_RE =
+  /serif|times|tinos|georgia|gelasio|garamond|cambria|caladea|palatino|baskerville|book|lora|merriweather|playfair|crimson|cormorant|minion|bodoni|caslon|didot|charter|bitter|spectral|vollkorn|alegreya|domine|cardo|noticia|cinzel|prata|roman|antiqua|century|goudy|hoefler|sabon|trajan|newsreader|ebgaramond|riwaya|amiri|scheherazade|bembo|plantin|janson|fournier|utopia|hatton|theseasons|tanmoncheri/i;
+
+const autoFontBytesCache = new Map(); // key: "slug:weight:style:subset" -> { bytes: Uint8Array, cssFaceName }
+const autoFontPending = new Map();
+const failedAutoFonts = new Set();
+
+function parseFontNameToSourceSpec(cleanBase) {
+  const raw = String(cleanBase || '').replace(/^[A-Z]{6}\+/, '').trim();
+  if (!raw || /^g_d\d+_f\d+$/i.test(raw)) return null;
+
+  const lower = raw.toLowerCase();
+  const isItalic = /italic|ital\b|oblique|\bobl\b/i.test(lower);
+  let weight = 400;
+  if (/black|heavy|900/i.test(lower)) weight = 900;
+  else if (/extrabold|ultrabold|extrab|800/i.test(lower)) weight = 800;
+  else if (/semibold|demibold|semib|demi|600/i.test(lower)) weight = 600;
+  else if (/bold|700/i.test(lower)) weight = 700;
+  else if (/medium|500/i.test(lower)) weight = 500;
+  else if (/light|300/i.test(lower)) weight = 300;
+  else if (/thin|hairline|100/i.test(lower)) weight = 100;
+
+  // Iteratively strip Canva / PostScript / encoding / truncated style & weight suffixes
+  let family = raw
+    .replace(/[_-]\d+pt/gi, '')
+    .replace(/[-_](Identity-[HV]|WinAnsi|MacRoman|Uni[A-Z0-9-]+)$/i, '')
+    .trim();
+  const delimSuffixRe =
+    /[-,_\s]+(Regular|Regul|Reg|Roman|Normal|Book|BoldItalic|BoldOblique|SemiBoldItalic|MediumItalic|LightItalic|ExtraBold|UltraBold|SemiBold|DemiBold|Bold|Italic|Ital|Oblique|Obl|Medium|Med|Light|Thin|Black|Heavy|Condensed|Narrow|Compressed|Extended|MT|PS|PSMT|Std|Pro|Display|Text|Caption|Subhead|Variable)$/i;
+  const gluedSuffixRe =
+    /(BoldItalic|BoldOblique|SemiBold|ExtraBold|UltraBold|DemiBold|Regular|Regul|Italic|Oblique|Medium|Bold|Light|Black|Heavy|PSMT|PS|MT|Std|Pro)$/i;
+
+  for (let i = 0; i < 6; i++) {
+    const prev = family;
+    family = family.replace(delimSuffixRe, '').trim();
+    if (family === prev) {
+      const stripped = family.replace(gluedSuffixRe, '').trim();
+      if (stripped.length >= 3) family = stripped;
+    }
+    if (family === prev) break;
+  }
+
+  if (!family) return null;
+
+  const compactKey = family.toLowerCase().replace(/[^a-z0-9]/g, '');
+  let slug = FONT_ALIAS_TO_FONTSOURCE[compactKey];
+  if (!slug) {
+    slug = family
+      .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
+      .replace(/[_\s]+/g, '-')
+      .replace(/[^a-zA-Z0-9-]/g, '')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .toLowerCase();
+  }
+  if (!slug || slug.length < 2) return null;
+
+  return {
+    slug,
+    weight,
+    style: isItalic ? 'italic' : 'normal',
+    displayName: family.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[-_]+/g, ' ').trim(),
+  };
+}
+
+/**
+ * Fetch exact matching .ttf font from jsDelivr Fontsource CDN (CORS-enabled!) and cache
+ * permanently offline inside IndexedDB so edited PDFs keep the EXACT original book font!
+ */
+async function fetchAutoMatchedFontBytes(spec, subset = 'latin') {
+  if (!spec?.slug) return null;
+  const weightCandidates = [spec.weight];
+  if (spec.weight >= 600 && !weightCandidates.includes(700)) weightCandidates.push(700);
+  if (spec.weight < 600 && !weightCandidates.includes(400)) weightCandidates.push(400);
+  if (!weightCandidates.includes(400)) weightCandidates.push(400);
+
+  const styleCandidates = spec.style === 'italic' ? ['italic', 'normal'] : ['normal'];
+
+  for (const w of weightCandidates) {
+    for (const st of styleCandidates) {
+      const cacheKey = `${spec.slug}:${w}:${st}:${subset}`;
+      if (autoFontBytesCache.has(cacheKey)) return autoFontBytesCache.get(cacheKey);
+      if (failedAutoFonts.has(cacheKey)) continue;
+
+      if (!autoFontPending.has(cacheKey)) {
+        autoFontPending.set(
+          cacheKey,
+          (async () => {
+            try {
+              const url = `https://cdn.jsdelivr.net/fontsource/fonts/${encodeURIComponent(spec.slug)}@latest/${subset}-${w}-${st}.ttf`;
+              const res = await fetch(url);
+              if (!res.ok) {
+                failedAutoFonts.add(cacheKey);
+                return null;
+              }
+              const buf = await res.arrayBuffer();
+              if (!buf || buf.byteLength < 1024) {
+                failedAutoFonts.add(cacheKey);
+                return null;
+              }
+              const bytes = new Uint8Array(buf);
+              const cssFaceName = `LibrotekaAuto_${spec.slug.replace(/[^a-z0-9]/g, '')}_${w}_${st}_${subset}`;
+              const record = { bytes, cssFaceName, slug: spec.slug, weight: w, style: st, subset };
+              autoFontBytesCache.set(cacheKey, record);
+              registerCssFontFace(cssFaceName, bytes, { weight: String(w), style: st });
+
+              // Persist permanently offline in IndexedDB!
+              storage
+                .saveCustomFont({
+                  id: `auto:${cacheKey}`,
+                  name: `${spec.displayName} ${w}`,
+                  autoCached: true,
+                  cacheKey,
+                  cssFaceName,
+                  weight: w,
+                  style: st,
+                  data: buf,
+                })
+                .catch(() => {});
+
+              return record;
+            } catch {
+              failedAutoFonts.add(cacheKey);
+              return null;
+            } finally {
+              autoFontPending.delete(cacheKey);
+            }
+          })()
+        );
+      }
+
+      const found = await autoFontPending.get(cacheKey);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function detectFontProfile(fontName, styles, pdfPageObj = null) {
+  let fontObj = null;
+  try {
+    if (pdfPageObj?.commonObjs?.has?.(fontName)) {
+      fontObj = pdfPageObj.commonObjs.get(fontName);
+    }
+  } catch {
+    // ignore if font not in commonObjs
+  }
+
+  const realPdfName = String(fontObj?.name || '').trim();
+  const cleanName = realPdfName.replace(/^[A-Z]{6}\+/, '');
+  const styleFamily = String(styles?.[fontName]?.fontFamily || '');
+  const raw = `${cleanName} ${styleFamily} ${fontName || ''}`.toLowerCase();
+
+  const isMono = /mono|courier|consol|code|inconsolata|cousine/i.test(raw);
+  const isSerif =
+    !isMono &&
+    !/\bsans\b|sans-serif|helvetica|arial|inter|montserrat|roboto|lato|poppins|nunito|raleway|quicksand|worksans|dmsans|opensans|ptsans|notosans|firasans|carlito|arimo|jost/i.test(
+      cleanName.toLowerCase()
+    ) &&
+    (SERIF_NAME_RE.test(cleanName) || (styleFamily.toLowerCase().includes('serif') && !styleFamily.toLowerCase().includes('sans')));
+  const isBold = Boolean(fontObj?.bold) || /bold|black|heavy|semibold|demi|extrabold|700|800|900/i.test(cleanName);
+  const isItalic = Boolean(fontObj?.italic) || /italic|oblique/i.test(cleanName);
+
+  const sourceSpec = parseFontNameToSourceSpec(cleanName);
+
+  let fontKey = 'sans';
+  if (isMono) fontKey = 'mono';
+  else if (isSerif) fontKey = 'serif';
+  else if (isBold) fontKey = 'sans-bold';
+
+  return {
+    fontKey,
+    isMono,
+    isSerif,
+    isBold,
+    isItalic,
+    realPdfName,
+    cleanName,
+    sourceSpec,
+    rawFamily: raw,
+  };
+}
+
+function mapProfileToStandardFontName(profile, baseName = '') {
+  const combined = `${baseName} ${profile?.rawFamily || ''}`.toLowerCase();
+  const isMono = Boolean(profile?.isMono) || /mono|courier|consol/i.test(combined);
+  const isSerif =
+    !isMono &&
+    (Boolean(profile?.isSerif) || (SERIF_NAME_RE.test(combined) && !/\bsans\b|sans-serif/i.test(combined)));
+  const isBold = Boolean(profile?.isBold) || /bold|black|heavy|semibold|demi/i.test(combined);
+  const isItalic = Boolean(profile?.isItalic) || /italic|oblique/i.test(combined);
+
+  if (isMono) {
+    if (isBold && isItalic) return 'CourierBoldOblique';
+    if (isBold) return 'CourierBold';
+    if (isItalic) return 'CourierOblique';
+    return 'Courier';
+  }
+  if (isSerif) {
+    if (isBold && isItalic) return 'TimesRomanBoldItalic';
+    if (isBold) return 'TimesRomanBold';
+    if (isItalic) return 'TimesRomanItalic';
+    return 'TimesRoman';
+  }
+  if (isBold && isItalic) return 'HelveticaBoldOblique';
+  if (isBold) return 'HelveticaBold';
+  if (isItalic) return 'HelveticaOblique';
+  return 'Helvetica';
+}
+
+/**
+ * Parse a PDF /ToUnicode CMap stream into a Map<cidNumber, unicodeCodePoint>.
+ */
+function parseToUnicodeCMap(cmapText) {
+  const map = new Map();
+  if (!cmapText) return map;
+
+  const bfcharBlocks = cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g);
+  for (const m of bfcharBlocks) {
+    const pairs = m[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g);
+    for (const p of pairs) {
+      const cid = parseInt(p[1], 16);
+      const dstHex = p[2];
+      if (dstHex.length <= 4) {
+        const uni = parseInt(dstHex, 16);
+        if (uni >= 0x20 && uni <= 0xfffd && !(uni >= 0xd800 && uni <= 0xdfff)) {
+          map.set(cid, uni);
+        }
+      }
+    }
+  }
+
+  const bfrangeBlocks = cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g);
+  for (const m of bfrangeBlocks) {
+    const body = m[1];
+    const arrRanges = body.matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*\[([^\]]+)\]/g);
+    for (const r of arrRanges) {
+      const start = parseInt(r[1], 16);
+      const end = parseInt(r[2], 16);
+      const items = [...r[3].matchAll(/<([0-9a-fA-F]+)>/g)];
+      for (let i = 0; i < items.length && start + i <= end; i++) {
+        const dstHex = items[i][1];
+        if (dstHex.length <= 4) {
+          const uni = parseInt(dstHex, 16);
+          if (uni >= 0x20 && uni <= 0xfffd && !(uni >= 0xd800 && uni <= 0xdfff)) {
+            map.set(start + i, uni);
+          }
+        }
+      }
+    }
+    const linRanges = body.matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g);
+    for (const r of linRanges) {
+      const start = parseInt(r[1], 16);
+      const end = parseInt(r[2], 16);
+      if (r[3].length > 4 || end - start > 512) continue;
+      const baseUni = parseInt(r[3], 16);
+      for (let c = start; c <= end; c++) {
+        const uni = baseUni + (c - start);
+        if (uni >= 0x20 && uni <= 0xfffd && !(uni >= 0xd800 && uni <= 0xdfff)) {
+          map.set(c, uni);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function calcSfntChecksum(bytes) {
+  let sum = 0;
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 4) {
+    const b0 = bytes[i] || 0;
+    const b1 = i + 1 < len ? bytes[i + 1] : 0;
+    const b2 = i + 2 < len ? bytes[i + 2] : 0;
+    const b3 = i + 3 < len ? bytes[i + 3] : 0;
+    sum = (sum + (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0)) >>> 0;
+  }
+  return sum >>> 0;
+}
+
+/**
+ * Rebuild a spec-compliant Windows Unicode (Platform 3, Encoding 1, Format 4) `cmap` table
+ * inside a PDF's embedded TrueType font (`FontFile2`) from its `/ToUnicode` CMap so BOTH
+ * the browser (`new FontFace`) and `pdf-lib`/`fontkit` render the EXACT original book font!
+ */
+function injectUnicodeCmapIntoTrueType(rawBytes, toUnicodeMap, cidToGidBytes = null) {
+  if (!rawBytes || rawBytes.length < 32 || !toUnicodeMap || toUnicodeMap.size < 4) return null;
+  const srcDv = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+  const sfntVersion = srcDv.getUint32(0, false);
+  // TrueType SFNT only (0x00010000 or 'true')
+  if (sfntVersion !== 0x00010000 && sfntVersion !== 0x74727565) return null;
+
+  const numTables = srcDv.getUint16(4, false);
+  if (numTables < 4 || numTables > 64 || 12 + numTables * 16 > rawBytes.length) return null;
+
+  const tables = new Map();
+  for (let i = 0; i < numTables; i++) {
+    const off = 12 + i * 16;
+    const tag = String.fromCharCode(
+      rawBytes[off],
+      rawBytes[off + 1],
+      rawBytes[off + 2],
+      rawBytes[off + 3]
+    );
+    const tblOff = srcDv.getUint32(off + 8, false);
+    const tblLen = srcDv.getUint32(off + 12, false);
+    if (tblOff + tblLen > rawBytes.length) return null;
+    tables.set(tag, rawBytes.slice(tblOff, tblOff + tblLen));
+  }
+
+  const maxp = tables.get('maxp');
+  if (!maxp || maxp.length < 6) return null;
+  const numGlyphs = new DataView(maxp.buffer, maxp.byteOffset, maxp.byteLength).getUint16(4, false);
+  if (numGlyphs < 2) return null;
+
+  // Build unique unicode -> gid pairs (prefer first valid non-zero GID)
+  const uniToGid = new Map();
+  for (const [cid, uni] of toUnicodeMap.entries()) {
+    let gid = cid;
+    if (cidToGidBytes) {
+      const idx = cid * 2;
+      if (idx + 1 >= cidToGidBytes.length) continue;
+      gid = (cidToGidBytes[idx] << 8) | cidToGidBytes[idx + 1];
+    }
+    if (gid > 0 && gid < numGlyphs && !uniToGid.has(uni)) {
+      uniToGid.set(uni, gid);
+    }
+  }
+  if (uniToGid.size < 4) return null;
+
+  const pairs = Array.from(uniToGid.entries()).sort((a, b) => a[0] - b[0]);
+
+  // Group into contiguous Format-4 segments where idRangeOffset = 0
+  const segments = [];
+  for (const [uni, gid] of pairs) {
+    const last = segments[segments.length - 1];
+    if (last && uni === last.end + 1 && gid === last.lastGid + 1) {
+      last.end = uni;
+      last.lastGid = gid;
+    } else {
+      segments.push({
+        start: uni,
+        end: uni,
+        lastGid: gid,
+        idDelta: (gid - uni) & 0xffff,
+      });
+    }
+  }
+  segments.push({ start: 0xffff, end: 0xffff, lastGid: 0, idDelta: 1 });
+
+  const segCount = segments.length;
+  const subLen = 16 + 8 * segCount;
+  const cmapBytes = new Uint8Array(12 + subLen);
+  const cdv = new DataView(cmapBytes.buffer);
+  // cmap header: version=0, numTables=1
+  cdv.setUint16(0, 0, false);
+  cdv.setUint16(2, 1, false);
+  // subtable record: platformID=3 (Windows), encodingID=1 (Unicode BMP), offset=12
+  cdv.setUint16(4, 3, false);
+  cdv.setUint16(6, 1, false);
+  cdv.setUint32(8, 12, false);
+
+  const pow2 = 1 << Math.floor(Math.log2(segCount));
+  const entrySelector = Math.floor(Math.log2(segCount));
+  const searchRange = 2 * pow2;
+  const segCountX2 = segCount * 2;
+  const rangeShift = segCountX2 - searchRange;
+
+  cdv.setUint16(12, 4, false); // format 4
+  cdv.setUint16(14, subLen, false);
+  cdv.setUint16(16, 0, false); // language
+  cdv.setUint16(18, segCountX2, false);
+  cdv.setUint16(20, searchRange, false);
+  cdv.setUint16(22, entrySelector, false);
+  cdv.setUint16(24, rangeShift, false);
+
+  let pos = 26;
+  for (const seg of segments) {
+    cdv.setUint16(pos, seg.end, false);
+    pos += 2;
+  }
+  cdv.setUint16(pos, 0, false); // reservedPad
+  pos += 2;
+  for (const seg of segments) {
+    cdv.setUint16(pos, seg.start, false);
+    pos += 2;
+  }
+  for (const seg of segments) {
+    cdv.setUint16(pos, seg.idDelta, false);
+    pos += 2;
+  }
+  // idRangeOffset[] are all 0 (already zero-initialized)
+
+  tables.set('cmap', cmapBytes);
+
+  // Zero out head.checkSumAdjustment before calculating checksums
+  const head = tables.get('head');
+  if (head && head.length >= 12) {
+    head[8] = 0;
+    head[9] = 0;
+    head[10] = 0;
+    head[11] = 0;
+  }
+
+  const sortedTags = Array.from(tables.keys()).sort();
+  const outNumTables = sortedTags.length;
+  const headerSize = 12 + outNumTables * 16;
+  let totalSize = headerSize;
+  const offsets = new Map();
+  for (const tag of sortedTags) {
+    offsets.set(tag, totalSize);
+    const len = tables.get(tag).length;
+    totalSize += (len + 3) & ~3;
+  }
+
+  const out = new Uint8Array(totalSize);
+  const odv = new DataView(out.buffer);
+  const tPow2 = 1 << Math.floor(Math.log2(outNumTables));
+  const tEntrySel = Math.floor(Math.log2(outNumTables));
+  const tSearch = tPow2 * 16;
+  const tRange = outNumTables * 16 - tSearch;
+
+  odv.setUint32(0, sfntVersion, false);
+  odv.setUint16(4, outNumTables, false);
+  odv.setUint16(6, tSearch, false);
+  odv.setUint16(8, tEntrySel, false);
+  odv.setUint16(10, tRange, false);
+
+  let dirPos = 12;
+  for (const tag of sortedTags) {
+    const tbl = tables.get(tag);
+    const tblOff = offsets.get(tag);
+    out[dirPos] = tag.charCodeAt(0);
+    out[dirPos + 1] = tag.charCodeAt(1);
+    out[dirPos + 2] = tag.charCodeAt(2);
+    out[dirPos + 3] = tag.charCodeAt(3);
+    odv.setUint32(dirPos + 4, calcSfntChecksum(tbl), false);
+    odv.setUint32(dirPos + 8, tblOff, false);
+    odv.setUint32(dirPos + 12, tbl.length, false);
+    out.set(tbl, tblOff);
+    dirPos += 16;
+  }
+
+  if (head && head.length >= 12) {
+    const headOff = offsets.get('head');
+    const adj = (0xb1b0afba - calcSfntChecksum(out)) >>> 0;
+    odv.setUint32(headOff + 8, adj, false);
+  }
+
+  return out;
+}
+
+/**
+ * Validate whether an embedded PDF font binary has an accurate Unicode cmap matching the PDF's
+ * `/ToUnicode` table; if stripped/mismatched, automatically repair it with `injectUnicodeCmapIntoTrueType`.
+ */
+function prepareUsableEmbeddedFont(rawBytes, toUnicodeText, cidToGidBytes, fontkit) {
+  if (!rawBytes || rawBytes.length < 256 || !fontkit) return null;
+  const toUnicodeMap = parseToUnicodeCMap(toUnicodeText);
+
+  const verifyWithFontkit = (bytes) => {
+    try {
+      const fk = fontkit.create(bytes);
+      if (!fk || typeof fk.glyphForCodePoint !== 'function') return false;
+
+      if (toUnicodeMap.size >= 4) {
+        let checked = 0;
+        let matched = 0;
+        for (const [cid, uni] of toUnicodeMap.entries()) {
+          if (uni < 0x30) continue; // check letters/digits first
+          let expectedGid = cid;
+          if (cidToGidBytes) {
+            const idx = cid * 2;
+            if (idx + 1 >= cidToGidBytes.length) continue;
+            expectedGid = (cidToGidBytes[idx] << 8) | cidToGidBytes[idx + 1];
+          }
+          if (expectedGid <= 0) continue;
+          checked++;
+          const g = fk.glyphForCodePoint(uni);
+          if (g && g.id === expectedGid) matched++;
+          if (checked >= 12) break;
+        }
+        return checked >= 3 && matched / checked >= 0.8;
+      }
+
+      // No /ToUnicode: check standard ASCII letters map to distinct non-zero glyphs
+      const gids = new Set();
+      for (const cp of [0x61, 0x65, 0x69, 0x6f, 0x72, 0x73, 0x74, 0x6e]) {
+        const g = fk.glyphForCodePoint(cp);
+        if (g && g.id > 0) gids.add(g.id);
+      }
+      return gids.size >= 5;
+    } catch {
+      return false;
+    }
+  };
+
+  if (verifyWithFontkit(rawBytes)) return rawBytes;
+
+  if (toUnicodeMap.size >= 4) {
+    const repaired = injectUnicodeCmapIntoTrueType(rawBytes, toUnicodeMap, cidToGidBytes);
+    if (repaired && verifyWithFontkit(repaired)) {
+      return repaired;
+    }
+  }
+  return null;
+}
+
+function inspectPageFonts(pdfPage, PDFLib, fontkit = null) {
+  const results = [];
+  try {
+    const res = pdfPage?.node?.Resources?.();
+    if (!res) return results;
+    const fontDict =
+      res.lookupMaybe?.(PDFLib.PDFName.of('Font'), PDFLib.PDFDict) ||
+      res.lookup?.(PDFLib.PDFName.of('Font'));
+    if (!fontDict || typeof fontDict.entries !== 'function') return results;
+
+    const ctx = pdfPage.doc.context;
+    for (const [keyObj, valRef] of fontDict.entries()) {
+      const fDict = ctx.lookup(valRef);
+      if (!fDict || typeof fDict.lookup !== 'function') continue;
+
+      const baseFontObj = fDict.lookup(PDFLib.PDFName.of('BaseFont'));
+      const rawBase = baseFontObj?.decodeText?.() || String(baseFontObj || '').replace(/^\//, '');
+      const cleanBase = rawBase.replace(/^[A-Z]{6}\+/, '');
+
+      let descriptor = fDict.lookup(PDFLib.PDFName.of('FontDescriptor'));
+      let cidToGidBytes = null;
+      const descendants = fDict.lookup(PDFLib.PDFName.of('DescendantFonts'));
+      if (descendants && typeof descendants.get === 'function' && descendants.size() > 0) {
+        const desc0 = ctx.lookup(descendants.get(0));
+        if (!descriptor) {
+          descriptor = desc0?.lookup?.(PDFLib.PDFName.of('FontDescriptor'));
+        }
+        const cidMapObj = desc0?.lookup?.(PDFLib.PDFName.of('CIDToGIDMap'));
+        if (cidMapObj && typeof PDFLib.decodePDFRawStream === 'function' && cidMapObj.contents) {
+          try {
+            cidToGidBytes = PDFLib.decodePDFRawStream(cidMapObj).decode();
+          } catch {
+            // Identity or unsupported stream
+          }
+        }
+      }
+
+      let toUnicodeText = '';
+      const toUniObj = fDict.lookup(PDFLib.PDFName.of('ToUnicode'));
+      if (toUniObj && typeof PDFLib.decodePDFRawStream === 'function') {
+        try {
+          const decodedUni = PDFLib.decodePDFRawStream(toUniObj).decode();
+          if (decodedUni && decodedUni.length) {
+            toUnicodeText = new TextDecoder('latin1').decode(decodedUni);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      let rawFontBytes = null;
+      let flags = 0;
+      let fontWeightNum = 400;
+      if (descriptor && typeof descriptor.lookup === 'function') {
+        const flagsObj = descriptor.lookup(PDFLib.PDFName.of('Flags'));
+        if (typeof flagsObj?.asNumber === 'function') flags = flagsObj.asNumber();
+        const weightObj = descriptor.lookup(PDFLib.PDFName.of('FontWeight'));
+        if (typeof weightObj?.asNumber === 'function') fontWeightNum = weightObj.asNumber();
+
+        const stream =
+          descriptor.lookup(PDFLib.PDFName.of('FontFile2')) ||
+          descriptor.lookup(PDFLib.PDFName.of('FontFile3'));
+        if (stream && typeof PDFLib.decodePDFRawStream === 'function') {
+          try {
+            const decoded = PDFLib.decodePDFRawStream(stream).decode();
+            if (decoded && decoded.length > 256) {
+              rawFontBytes = decoded;
+            }
+          } catch {
+            // Unsupported filter; safe to skip
+          }
+        }
+      }
+
+      const usableFontBytes = rawFontBytes
+        ? prepareUsableEmbeddedFont(rawFontBytes, toUnicodeText, cidToGidBytes, fontkit)
+        : null;
+
+      const lower = cleanBase.toLowerCase();
+      const isMono = Boolean(flags & 1) || /mono|courier|consol/i.test(lower);
+      const isSerif =
+        !isMono &&
+        (Boolean(flags & 2) ||
+          (!/\bsans\b|sans-serif/i.test(lower) && SERIF_NAME_RE.test(lower)));
+      const isBold = fontWeightNum >= 600 || /bold|black|heavy|semibold|demi/i.test(lower);
+      const isItalic = Boolean(flags & 64) || /italic|oblique/i.test(lower);
+
+      results.push({
+        resName: String(keyObj || '').replace(/^\//, ''),
+        rawBase,
+        cleanBase,
+        normKey: cleanBase
+          .replace(/[-_](Identity-[HV]|WinAnsi|MacRoman)$/i, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, ''),
+        isMono,
+        isSerif,
+        isBold,
+        isItalic,
+        rawFontBytes,
+        usableFontBytes,
+      });
+    }
+  } catch {
+    // Non-fatal
+  }
+  return results;
+}
+
+function fontSupportsAllGlyphs(font, text) {
+  if (!text) return true;
+
+  try {
+    if (/\p{Extended_Pictographic}/u.test(text)) return false;
+  } catch {
+    // ignore
+  }
+
+  try {
+    font.encodeText(text);
+  } catch {
+    return false;
+  }
+
+  const fkFont = font?.embedder?.font;
+  if (fkFont) {
+    if (typeof fkFont.hasGlyphForCodePoint === 'function') {
+      for (const ch of text) {
+        if (/\s/.test(ch)) continue;
+        const cp = ch.codePointAt(0);
+        if (cp != null && !fkFont.hasGlyphForCodePoint(cp)) {
+          return false;
+        }
+      }
+    }
+    if (typeof fkFont.layout === 'function') {
+      try {
+        const run = fkFont.layout(text);
+        if (run?.glyphs?.some((g) => g && g.id === 0)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+async function renderTextFallbackPng(text, pdfFontSize, cssFamily, cssWeight, cssStyle, colorHex) {
+  const scale = 3;
+  const pxSize = Math.max(10, pdfFontSize * scale);
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  const stylePrefix = cssStyle === 'italic' ? 'italic ' : '';
+  const fontSpec = `${stylePrefix}${cssWeight || '400'} ${pxSize}px ${cssFamily}, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif`;
+  ctx.font = fontSpec;
+  const metrics = ctx.measureText(text);
+
+  const ascent = metrics.actualBoundingBoxAscent || pxSize * 0.85;
+  const descent = metrics.actualBoundingBoxDescent || pxSize * 0.25;
+  const pad = 4;
+  const w = Math.max(8, Math.ceil(metrics.width + pad * 2));
+  const h = Math.max(8, Math.ceil(ascent + descent + pad * 2));
+
+  canvas.width = w;
+  canvas.height = h;
+  const ctx2 = canvas.getContext('2d');
+  ctx2.font = fontSpec;
+  ctx2.fillStyle = colorHex || '#141414';
+  ctx2.textBaseline = 'alphabetic';
+  ctx2.fillText(text, pad, pad + ascent);
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+  const pngBytes = new Uint8Array(await blob.arrayBuffer());
+  return {
+    pngBytes,
+    pdfWidth: w / scale,
+    pdfHeight: h / scale,
+    pdfDescent: (descent + pad) / scale,
+  };
+}
+
+/**
+ * Group PDF.js text items into exact lines while preserving per-item sizes & fonts.
+ */
+function buildEditableLines(textContent, viewport, cropTransform, pdfPageObj = null) {
+  const items = (textContent?.items || []).filter(
+    (it) => typeof it.str === 'string' && it.str.trim().length > 0
+  );
+  if (!items.length || !viewport) return [];
+
+  const offX = cropTransform?.offsetX || 0;
+  const offY = cropTransform?.offsetY || 0;
+  const maxW = cropTransform?.displayWidth || viewport.width;
+  const maxH = cropTransform?.displayHeight || viewport.height;
+
+  const lines = [];
+
+  for (const item of items) {
+    const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+    const scaleY = Math.hypot(tx[2], tx[3]);
+    const scaleX = Math.hypot(tx[0], tx[1]);
+    const fontH = scaleY || scaleX || 12;
+    const horizScale = scaleX > 0 && scaleY > 0 ? Math.min(1, scaleX / scaleY) : 1;
+    const style = textContent?.styles?.[item.fontName] || {};
+    const ascent =
+      typeof style.ascent === 'number' ? Math.max(0.72, Math.min(1.0, style.ascent)) : 0.85;
+    const descent =
+      typeof style.descent === 'number' ? Math.max(-0.32, Math.min(-0.1, style.descent)) : -0.2;
+
+    const left = tx[4] - offX;
+    const baselineY = tx[5] - offY;
+    const top = baselineY - fontH * ascent;
+    const width = Math.max((item.width || 0) * viewport.scale, 10);
+    const height = fontH * (ascent - descent);
+    const itemPdfSize = Math.max(5, Math.round((fontH / viewport.scale) * 100) / 100);
+    const itemProfile = detectFontProfile(item.fontName, textContent?.styles, pdfPageObj);
+
+    if (left + width < 0 || left > maxW || top + height < 0 || top > maxH) continue;
+
+    const prev = lines[lines.length - 1];
+    const sameBaseline =
+      prev && Math.abs(prev.baselineY - baselineY) <= Math.min(prev.fontH, fontH) * 0.25;
+    const reasonableGap =
+      prev &&
+      left - (prev.left + prev.width) < Math.max(prev.fontH, fontH) * 2.0 &&
+      left >= prev.left - 3;
+
+    if (sameBaseline && reasonableGap) {
+      const gap = left - (prev.left + prev.width);
+      const sep =
+        gap > fontH * 0.16 && !prev.text.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '';
+      prev.text += sep + item.str;
+      prev.itemRuns.push({
+        text: sep + item.str,
+        pdfFontSize: itemPdfSize,
+        originalWidthPdf: width / viewport.scale,
+        pdfJsFontName: item.fontName || '',
+        fontProfile: itemProfile,
+        fontKey: itemProfile.fontKey,
+        horizScale,
+      });
+      const right = Math.max(prev.left + prev.width, left + width);
+      prev.width = right - prev.left;
+      prev.originalWidthPdf = prev.width / viewport.scale;
+      prev.top = Math.min(prev.top, top);
+      prev.height = Math.max(prev.height, height);
+    } else {
+      lines.push({
+        id: `ln-${lines.length}`,
+        text: item.str,
+        left,
+        top,
+        baselineY,
+        width,
+        height,
+        fontH,
+        ascent,
+        pdfFontSize: itemPdfSize,
+        originalWidthPdf: width / viewport.scale,
+        pdfJsFontName: item.fontName || '',
+        fontProfile: itemProfile,
+        fontKey: itemProfile.fontKey,
+        horizScale,
+        itemRuns: [
+          {
+            text: item.str,
+            pdfFontSize: itemPdfSize,
+            originalWidthPdf: width / viewport.scale,
+            pdfJsFontName: item.fontName || '',
+            fontProfile: itemProfile,
+            fontKey: itemProfile.fontKey,
+            horizScale,
+          },
+        ],
+      });
+    }
+  }
+
+  for (const line of lines) {
+    if (line.itemRuns.length > 1) {
+      let dom = line.itemRuns[0];
+      let bestLen = dom.text.trim().length;
+      for (const r of line.itemRuns) {
+        const len = r.text.trim().length;
+        if (len > bestLen) {
+          bestLen = len;
+          dom = r;
+        }
+      }
+      line.pdfFontSize = dom.pdfFontSize;
+      line.fontProfile = dom.fontProfile;
+      line.pdfJsFontName = dom.pdfJsFontName;
+      line.fontKey = dom.fontKey;
+      line.horizScale = dom.horizScale;
+    }
+  }
+
+  return lines;
+}
+
+/**
+ * Group adjacent paragraph lines into seamless multi-line editable blocks while keeping
+ * headings, isolated items, mixed-size lines, table columns, and captions independent!
+ */
+function buildEditableBlocks(textContent, viewport, cropTransform, pdfPageObj = null) {
+  const lines = buildEditableLines(textContent, viewport, cropTransform, pdfPageObj);
+  if (!lines.length) return [];
+
+  const blocks = [];
+
+  for (const line of lines) {
+    const prevBlock = blocks[blocks.length - 1];
+    let mergeWithPrev = false;
+
+    if (prevBlock) {
+      const prevLine = prevBlock.lines[prevBlock.lines.length - 1];
+      const dy = line.baselineY - prevLine.baselineY;
+      const avgFontH = (prevLine.fontH + line.fontH) / 2;
+      const sameSize =
+        Math.abs(line.pdfFontSize - prevLine.pdfFontSize) <= Math.max(0.8, prevLine.pdfFontSize * 0.08);
+      const sameStyle =
+        line.fontProfile.isBold === prevLine.fontProfile.isBold &&
+        line.fontProfile.isSerif === prevLine.fontProfile.isSerif &&
+        line.fontProfile.isMono === prevLine.fontProfile.isMono;
+      const naturalSpacing = dy > avgFontH * 0.72 && dy <= avgFontH * 1.85;
+      const leftAligned = Math.abs(line.left - prevLine.left) <= avgFontH * 2.8;
+      const horizOverlap =
+        Math.min(line.left + line.width, prevLine.left + prevLine.width) >
+        Math.max(line.left, prevLine.left);
+      const notMixed = line.itemRuns.length === 1 && prevLine.itemRuns.length === 1;
+
+      if (sameSize && sameStyle && naturalSpacing && leftAligned && horizOverlap && notMixed) {
+        mergeWithPrev = true;
+      }
+    }
+
+    if (mergeWithPrev) {
+      prevBlock.lines.push(line);
+      const minLeft = Math.min(prevBlock.left, line.left);
+      const minTop = Math.min(prevBlock.top, line.top);
+      const maxRight = Math.max(prevBlock.left + prevBlock.width, line.left + line.width);
+      const maxBot = Math.max(prevBlock.top + prevBlock.height, line.top + line.height);
+      prevBlock.left = minLeft;
+      prevBlock.top = minTop;
+      prevBlock.width = maxRight - minLeft;
+      prevBlock.height = maxBot - minTop;
+    } else {
+      blocks.push({
+        id: `blk-${blocks.length}`,
+        lines: [line],
+        left: line.left,
+        top: line.top,
+        width: line.width,
+        height: line.height,
+        pdfFontSize: line.pdfFontSize,
+        fontProfile: line.fontProfile,
+        pdfJsFontName: line.pdfJsFontName,
+        fontKey: line.fontKey,
+        horizScale: line.horizScale,
+      });
+    }
+  }
+
+  for (const blk of blocks) {
+    const diffs = [];
+    for (let i = 1; i < blk.lines.length; i++) {
+      const d = blk.lines[i].baselineY - blk.lines[i - 1].baselineY;
+      if (d > 4) diffs.push(d);
+    }
+    blk.lineStepCss = diffs.length ? medianOf(diffs) : blk.lines[0].fontH * 1.32;
+  }
+
+  return blocks;
+}
+
+function mergeAdjacentRuns(runs) {
+  const out = [];
+  for (const r of runs || []) {
+    if (!r || typeof r.text !== 'string' || r.text.length === 0) continue;
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      Math.abs((prev.fontSize || 14) - (r.fontSize || 14)) < 0.05 &&
+      (prev.colorHex || '#141414').toLowerCase() === (r.colorHex || '#141414').toLowerCase() &&
+      (prev.fontKey || 'auto') === (r.fontKey || 'auto')
+    ) {
+      prev.text += r.text;
+    } else {
+      out.push({
+        text: r.text,
+        fontSize: r.fontSize,
+        colorHex: r.colorHex,
+        fontKey: r.fontKey,
+      });
+    }
+  }
+  return out;
+}
+
+function applyStyleToRunRange(runs, start, end, styleDelta) {
+  const result = [];
+  let pos = 0;
+  for (const run of runs) {
+    const len = run.text.length;
+    const rStart = pos;
+    const rEnd = pos + len;
+    pos = rEnd;
+
+    if (rEnd <= start || rStart >= end) {
+      result.push({ ...run });
+      continue;
+    }
+
+    const cutA = Math.max(0, start - rStart);
+    const cutB = Math.min(len, end - rStart);
+
+    if (cutA > 0) {
+      result.push({ ...run, text: run.text.slice(0, cutA) });
+    }
+    if (cutB > cutA) {
+      result.push({
+        ...run,
+        ...styleDelta,
+        text: run.text.slice(cutA, cutB),
+      });
+    }
+    if (cutB < len) {
+      result.push({ ...run, text: run.text.slice(cutB) });
+    }
+  }
+  return mergeAdjacentRuns(result);
+}
+
+/**
+ * Compute exact text-node character offsets inside `editorEl` (100% consistent across multi-line divs!).
+ */
+function getEditorSelectionOffsets(editorEl) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!editorEl.contains(range.startContainer) || !editorEl.contains(range.endContainer)) {
+    return null;
+  }
+
+  const offsetFor = (targetNode, targetOffset) => {
+    if (targetNode.nodeType === Node.TEXT_NODE) {
+      const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
+      let pos = 0;
+      let n;
+      while ((n = walker.nextNode())) {
+        if (n === targetNode) return pos + Math.min(targetOffset, n.nodeValue.length);
+        pos += n.nodeValue.length;
+      }
+      return pos;
+    }
+    // Element container: count text inside preceding child nodes up to targetOffset
+    const preRange = document.createRange();
+    preRange.setStart(editorEl, 0);
+    preRange.setEnd(targetNode, targetOffset);
+    const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
+    let pos = 0;
+    let n;
+    while ((n = walker.nextNode())) {
+      if (preRange.intersectsNode(n)) {
+        // Check if text node is strictly before target boundary
+        const cmp = preRange.comparePoint(n, n.nodeValue.length);
+        if (cmp <= 0) pos += n.nodeValue.length;
+      }
+    }
+    return pos;
+  };
+
+  const a = offsetFor(range.startContainer, range.startOffset);
+  const b = offsetFor(range.endContainer, range.endOffset);
+  return { start: Math.min(a, b), end: Math.max(a, b) };
+}
+
+function restoreEditorSelectionOffsets(editorEl, start, end) {
+  const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
+  let node;
+  let pos = 0;
+  let startNode = null;
+  let startOff = 0;
+  let endNode = null;
+  let endOff = 0;
+  let lastTextNode = null;
+
+  while ((node = walker.nextNode())) {
+    lastTextNode = node;
+    const len = node.nodeValue.length;
+    if (!startNode && start <= pos + len) {
+      startNode = node;
+      startOff = Math.max(0, start - pos);
+    }
+    if (!endNode && end <= pos + len) {
+      endNode = node;
+      endOff = Math.max(0, end - pos);
+      break;
+    }
+    pos += len;
+  }
+
+  if (!startNode && lastTextNode) {
+    startNode = lastTextNode;
+    startOff = lastTextNode.nodeValue.length;
+  }
+  if (!endNode && lastTextNode) {
+    endNode = lastTextNode;
+    endOff = lastTextNode.nodeValue.length;
+  }
+
+  if (!startNode || !endNode) return;
+  try {
+    const range = document.createRange();
+    range.setStart(startNode, startOff);
+    range.setEnd(endNode, endOff);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch {
+    // ignore
+  }
+}
+
+function extractRunsFromContainer(containerEl, stopEl, baseRun) {
+  const rawRuns = [];
+  const walker = document.createTreeWalker(containerEl, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const cleanText = (node.nodeValue || '').replace(/[\r\n]+/g, '');
+    if (!cleanText.length) continue;
+
+    let el = node.parentElement;
+    let fontSize = baseRun.fontSize;
+    let colorHex = baseRun.colorHex;
+    let fontKey = baseRun.fontKey;
+
+    while (el && el !== stopEl) {
+      if (el.dataset?.pdfSize) {
+        const parsed = parseFloat(el.dataset.pdfSize);
+        if (Number.isFinite(parsed) && parsed >= 4) fontSize = parsed;
+      }
+      if (el.dataset?.pdfColor) colorHex = el.dataset.pdfColor;
+      if (el.dataset?.pdfFont) fontKey = el.dataset.pdfFont;
+      el = el.parentElement;
+    }
+
+    rawRuns.push({ text: cleanText, fontSize, colorHex, fontKey });
+  }
+  return mergeAdjacentRuns(rawRuns);
+}
+
+/**
+ * Extract an array of lines (each line = array of styled runs) from a multi-line contenteditable block.
+ */
+function extractLinesRunsFromBlockEditor(editorEl, baseRun) {
+  const linesOut = [];
+  let looseRuns = [];
+
+  const flushLoose = () => {
+    if (looseRuns.length) {
+      linesOut.push(mergeAdjacentRuns(looseRuns));
+      looseRuns = [];
+    }
+  };
+
+  for (const child of Array.from(editorEl.childNodes)) {
+    if (child.nodeType === Node.ELEMENT_NODE && (child.tagName === 'DIV' || child.tagName === 'P')) {
+      flushLoose();
+      linesOut.push(extractRunsFromContainer(child, editorEl, baseRun));
+    } else if (child.nodeType === Node.ELEMENT_NODE && child.tagName === 'BR') {
+      flushLoose();
+      linesOut.push([]);
+    } else if (child.nodeType === Node.TEXT_NODE) {
+      const txt = (child.nodeValue || '').replace(/[\r\n]+/g, '');
+      if (txt.length) looseRuns.push({ text: txt, ...baseRun });
+    } else if (child.nodeType === Node.ELEMENT_NODE) {
+      looseRuns.push(...extractRunsFromContainer(child, editorEl, baseRun));
+    }
+  }
+  flushLoose();
+
+  if (!linesOut.length) linesOut.push([]);
+  return linesOut;
+}
+
+function linesRunsEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const la = a[i] || [];
+    const lb = b[i] || [];
+    if (la.length !== lb.length) return false;
+    for (let j = 0; j < la.length; j++) {
+      if (
+        la[j].text !== lb[j].text ||
+        Math.abs((la[j].fontSize || 14) - (lb[j].fontSize || 14)) >= 0.05 ||
+        (la[j].colorHex || '').toLowerCase() !== (lb[j].colorHex || '').toLowerCase() ||
+        (la[j].fontKey || 'auto') !== (lb[j].fontKey || 'auto')
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export class PdfDirectEditor {
+  constructor(callbacks) {
+    this.callbacks = callbacks;
+
+    this.active = false;
+    this.tool = 'edit-text'; // 'edit-text' | 'move' | 'add-text'
+
+    this.pageBlocks = []; // Whole-page editable blocks on the current page
+    this.addedBlocks = []; // User-added "+ Shto tekst" blocks
+    this.movedRegions = []; // User-moved image/graphic cutouts
+    this.undoStack = []; // { type, id, snapshot }
+
+    this.activeBlockState = null; // Currently focused blockState
+    this._savedSelection = null;
+
+    this.customFonts = new Map();
+    this.selectedFontKey = 'auto';
+    this.selectedFontSize = 14;
+    this.selectedColor = 'auto';
+
+    this.cacheDom();
+    this.bindEvents();
+    this.loadInstalledCustomFonts();
+  }
+
+  cacheDom() {
+    this.el = {
+      toolbar: document.getElementById('pdfEditToolbar'),
+      layer: document.getElementById('pdfDirectEditLayer'),
+      modeEditBtn: document.getElementById('pdfEditModeReplaceBtn'),
+      modeMoveBtn: document.getElementById('pdfEditModeMoveBtn'),
+      modeAddBtn: document.getElementById('pdfEditModeAddBtn'),
+      fontSelect: document.getElementById('pdfEditFontSelect'),
+      addFontBtn: document.getElementById('pdfEditAddFontBtn'),
+      customFontInput: document.getElementById('pdfCustomFontInput'),
+      sizeDecBtn: document.getElementById('pdfEditSizeDecBtn'),
+      sizeInput: document.getElementById('pdfEditSizeInput'),
+      sizeIncBtn: document.getElementById('pdfEditSizeIncBtn'),
+      colorSelect: document.getElementById('pdfEditColorSelect'),
+      undoBtn: document.getElementById('pdfEditUndoBtn'),
+      patchCount: document.getElementById('pdfEditPatchCount'),
+      downloadBtn: document.getElementById('pdfEditDownloadBtn'),
+      cancelBtn: document.getElementById('pdfEditCancelBtn'),
+      saveBtn: document.getElementById('pdfEditSaveBtn'),
+    };
+  }
+
+  async loadInstalledCustomFonts() {
+    try {
+      const saved = await storage.getAllCustomFonts();
+      for (const f of saved || []) {
+        if (!f?.id || !f?.data) continue;
+        const bytes = new Uint8Array(f.data);
+        if (f.autoCached && f.cacheKey) {
+          const cssFaceName = f.cssFaceName || `LibrotekaAuto_${f.cacheKey.replace(/[^a-z0-9]/gi, '_')}`;
+          const parts = String(f.cacheKey).split(':');
+          const weight = String(f.weight || parts[1] || '400');
+          const style = f.style || parts[2] || 'normal';
+          autoFontBytesCache.set(f.cacheKey, { bytes, cssFaceName, weight: Number(weight) || 400, style });
+          registerCssFontFace(cssFaceName, bytes, { weight, style });
+          continue;
+        }
+        const cssFaceName = `LibrotekaCustom_${f.id.replace(/[^a-zA-Z0-9]/g, '')}`;
+        this.customFonts.set(f.id, { id: f.id, name: f.name, cssFaceName, bytes });
+        registerCssFontFace(cssFaceName, bytes);
+      }
+      this.refreshFontSelectOptions();
+    } catch {
+      // ignore if IndexedDB not ready yet
+    }
+  }
+
+  refreshFontSelectOptions() {
+    const sel = this.el.fontSelect;
+    if (!sel) return;
+    const prev = sel.value || this.selectedFontKey;
+    sel.innerHTML = '';
+
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = 'Origjinali (Auto)';
+    sel.appendChild(autoOpt);
+
+    for (const [key, spec] of Object.entries(BUILTIN_FONTS)) {
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = spec.label;
+      sel.appendChild(opt);
+    }
+
+    if (this.customFonts.size > 0) {
+      const group = document.createElement('optgroup');
+      group.label = 'Fontet e instaluara';
+      for (const f of this.customFonts.values()) {
+        const opt = document.createElement('option');
+        opt.value = f.id;
+        opt.textContent = f.name;
+        group.appendChild(opt);
+      }
+      sel.appendChild(group);
+    }
+
+    const exists = Array.from(sel.options).some((o) => o.value === prev);
+    sel.value = exists ? prev : 'auto';
+    this.selectedFontKey = sel.value;
+  }
+
+  getFontVisualStyle(fontKey, blockCtx = null) {
+    if (fontKey === 'auto' && blockCtx) {
+      const prof = blockCtx.fontProfile || {};
+      const detKey = prof.isMono
+        ? 'mono'
+        : prof.isSerif
+          ? 'serif'
+          : prof.isBold
+            ? 'sans-bold'
+            : blockCtx.detectedFontKey || 'sans';
+      const fallbackSpec = BUILTIN_FONTS[detKey] || BUILTIN_FONTS.sans;
+      const embFace = blockCtx.embeddedCssFaceName ? `"${blockCtx.embeddedCssFaceName}", ` : '';
+      const autoFace = blockCtx.autoCssFaceName ? `"${blockCtx.autoCssFaceName}", ` : '';
+      const stdCss = prof.isMono
+        ? '"Courier New", Courier, monospace'
+        : prof.isSerif
+          ? '"Times New Roman", Times, Georgia, serif'
+          : 'Helvetica, Arial, sans-serif';
+      return {
+        cssFamily: `${embFace}${autoFace}${stdCss}, ${fallbackSpec.cssFamily}`,
+        cssWeight: prof.isBold ? '700' : '400',
+        cssStyle: prof.isItalic ? 'italic' : 'normal',
+      };
+    }
+    if (this.customFonts.has(fontKey)) {
+      const cf = this.customFonts.get(fontKey);
+      return { cssFamily: `"${cf.cssFaceName}", sans-serif`, cssWeight: '400', cssStyle: 'normal' };
+    }
+    const spec = BUILTIN_FONTS[fontKey] || BUILTIN_FONTS.sans;
+    return { cssFamily: spec.cssFamily, cssWeight: spec.cssWeight, cssStyle: 'normal' };
+  }
+
+  async installCustomFontFile(file) {
+    if (!file) return;
+    if (!/\.(ttf|otf)$/i.test(file.name)) {
+      this.callbacks.notify('Zgjidh një skedar fonti .ttf ose .otf.', 'error');
+      return;
+    }
+
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const cleanName = file.name.replace(/\.(ttf|otf)$/i, '').replace(/[_-]+/g, ' ').trim();
+      const id = `cf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const cssFaceName = `LibrotekaCustom_${id.replace(/[^a-zA-Z0-9]/g, '')}`;
+
+      await storage.saveCustomFont({ id, name: cleanName, data: buf });
+      this.customFonts.set(id, { id, name: cleanName, cssFaceName, bytes });
+      await registerCssFontFace(cssFaceName, bytes);
+
+      this.selectedFontKey = id;
+      this.refreshFontSelectOptions();
+      if (this.el.fontSelect) this.el.fontSelect.value = id;
+
+      if (this.activeBlockState) {
+        this.applyStyleToActiveBlock({ fontKey: id });
+      }
+
+      this.callbacks.notify(`Fonti "${cleanName}" u instalua dhe është gati për PDF!`, 'success');
+    } catch (err) {
+      this.callbacks.notify(`Nuk u instalua fonti: ${err.message}`, 'error');
+    }
+  }
+
+  getActiveBaseRun(state) {
+    return {
+      fontSize: state?.pdfFontSize || this.selectedFontSize || 14,
+      colorHex: state?.inkHex || '#141414',
+      fontKey: state?.fontKey || 'auto',
+    };
+  }
+
+  /**
+   * Lazily sample exact background RGB, ink RGB, visualAscentPdf & live previewScale from #pdfCanvas.
+   */
+  ensureBlockMetricsSampled(state) {
+    if (state.metricsSampled) return;
+    state.metricsSampled = true;
+
+    const ctx = this.callbacks.getCurrentContext();
+    if (!ctx?.viewport) return;
+    const maxW = ctx.cropTransform?.displayWidth || ctx.viewport.width;
+    const maxH = ctx.cropTransform?.displayHeight || ctx.viewport.height;
+
+    const firstLine = state.origLines?.[0];
+    const sampled = sampleLineMetricsFromCanvas(
+      ctx.canvas,
+      state.origLeft,
+      state.origTop,
+      state.origWidth,
+      state.origHeight,
+      firstLine ? firstLine.baselineY : state.origTop + state.origHeight * 0.8,
+      maxW,
+      maxH,
+      ctx.viewport.scale
+    );
+
+    state.bgHex = sampled.bgHex;
+    state.inkHex = sampled.inkHex;
+    state.originalInkHex = sampled.inkHex;
+    state.visualAscentPdf = sampled.visualAscentPdf;
+
+    // Update untouched runs with the newly sampled true ink color
+    for (const lineRuns of state.originalLinesRuns || []) {
+      for (const r of lineRuns) r.colorHex = sampled.inkHex;
+    }
+    for (const lineRuns of state.currentLinesRuns || []) {
+      for (const r of lineRuns) {
+        if (!r._customColor) r.colorHex = sampled.inkHex;
+      }
+    }
+
+    // Calibrate live preview CSS width so fallback fonts never look wider than the original book
+    if (firstLine && firstLine.itemRuns?.length === 1) {
+      const st = this.getFontVisualStyle(state.fontKey || 'auto', state);
+      state.previewScale = computeLivePreviewScaleFactor(
+        firstLine.text,
+        st.cssFamily,
+        st.cssWeight,
+        st.cssStyle,
+        firstLine.pdfFontSize * ctx.viewport.scale,
+        firstLine.width
+      );
+    }
+
+    if (state.ghostEl) {
+      state.ghostEl.style.backgroundColor = state.bgHex;
+    }
+    if (state.wrapEl) {
+      state.wrapEl.style.setProperty('--block-bg', state.bgHex);
+      state.wrapEl.style.setProperty('--block-ink', state.inkHex);
+    }
+  }
+
+  renderBlockLinesIntoEditor(editorEl, linesRuns, state, viewportScale) {
+    editorEl.innerHTML = '';
+    const pScale = state?.previewScale || 1;
+    const safeLines = linesRuns && linesRuns.length ? linesRuns : [[]];
+
+    safeLines.forEach((lineRuns, lineIdx) => {
+      const div = document.createElement('div');
+      div.className = 'pdf-block-line';
+      const origLine = state.origLines?.[lineIdx];
+      if (origLine && state.origLines.length > 1) {
+        div.style.minHeight = `${Math.max(10, state.lineStepCss).toFixed(1)}px`;
+        const indentPx = Math.max(0, origLine.left - state.origLeft);
+        if (indentPx > 1) div.style.paddingLeft = `${indentPx.toFixed(1)}px`;
+      }
+
+      if (!lineRuns || !lineRuns.length) {
+        div.appendChild(document.createElement('br'));
+      } else {
+        for (const run of lineRuns) {
+          const span = document.createElement('span');
+          const st = this.getFontVisualStyle(run.fontKey || 'auto', state);
+          span.dataset.pdfSize = String(run.fontSize);
+          span.dataset.pdfColor = run.colorHex;
+          span.dataset.pdfFont = run.fontKey || 'auto';
+          span.style.fontFamily = st.cssFamily;
+          span.style.fontWeight = st.cssWeight;
+          span.style.fontStyle = st.cssStyle;
+          span.style.fontSize = `${(run.fontSize * viewportScale * pScale).toFixed(2)}px`;
+          span.style.color = run.colorHex;
+          span.style.verticalAlign = 'baseline';
+          span.textContent = run.text;
+          div.appendChild(span);
+        }
+      }
+      editorEl.appendChild(div);
+    });
+  }
+
+  syncBlockStateFromDom(state, pushUndoIfFirst = true) {
+    if (!state?.editorEl) return;
+    this.ensureBlockMetricsSampled(state);
+
+    const baseRun = this.getActiveBaseRun(state);
+    const extracted = extractLinesRunsFromBlockEditor(state.editorEl, baseRun);
+    const wasModified = state.modified;
+
+    if (state.isAdded) {
+      state.currentLinesRuns = extracted;
+      state.modified = extracted.some((lr) => lr.some((r) => r.text.trim().length > 0));
+    } else {
+      const prevSnapshot = state.currentLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
+      state.currentLinesRuns = extracted;
+      state.modified = !linesRunsEqual(extracted, state.originalLinesRuns);
+      if (pushUndoIfFirst && !wasModified && state.modified) {
+        this.undoStack.push({
+          type: 'block-edit',
+          blockId: state.id,
+          prevLinesRuns: prevSnapshot,
+        });
+      }
+    }
+
+    this.applyBlockVisualState(state);
+    this.updateBadge();
+  }
+
+  applyBlockVisualState(state) {
+    if (!state?.wrapEl) return;
+    const activeChange = state.modified || state.moved || state.isAdded;
+    state.wrapEl.classList.toggle('is-modified', activeChange);
+    state.wrapEl.classList.toggle('is-moved', Boolean(state.moved));
+    state.wrapEl.style.left = `${(state.origLeft + state.offsetX).toFixed(1)}px`;
+    state.wrapEl.style.top = `${(state.origTop + state.offsetY).toFixed(1)}px`;
+
+    if (state.ghostEl) {
+      state.ghostEl.hidden = !activeChange || state.isAdded;
+      state.ghostEl.style.backgroundColor = state.bgHex || '#ffffff';
+    }
+    if (state.editorEl) {
+      state.editorEl.style.backgroundColor = activeChange
+        ? state.isAdded
+          ? 'transparent'
+          : state.bgHex || '#ffffff'
+        : 'transparent';
+    }
+  }
+
+  captureEditorSelection() {
+    const state = this.activeBlockState;
+    if (!state?.editorEl) return;
+    const offsets = getEditorSelectionOffsets(state.editorEl);
+    if (!offsets) return;
+    this._savedSelection = offsets;
+
+    const baseRun = this.getActiveBaseRun(state);
+    const linesRuns = extractLinesRunsFromBlockEditor(state.editorEl, baseRun);
+    const flatRuns = linesRuns.flat();
+    const fullText = flatRuns.map((r) => r.text).join('');
+
+    let pos = 0;
+    let activeRun = flatRuns[0] || baseRun;
+    for (const r of flatRuns) {
+      if (
+        offsets.start < pos + r.text.length ||
+        (offsets.start === pos + r.text.length && r === flatRuns[flatRuns.length - 1])
+      ) {
+        activeRun = r;
+        break;
+      }
+      pos += r.text.length;
+    }
+
+    if (activeRun && this.el.sizeInput && document.activeElement !== this.el.sizeInput) {
+      this.selectedFontSize = activeRun.fontSize;
+      this.el.sizeInput.value = String(Math.round(activeRun.fontSize * 10) / 10);
+    }
+
+    if (this.el.patchCount) {
+      if (offsets.end > offsets.start && offsets.end - offsets.start < fullText.length) {
+        const snippet = fullText.slice(offsets.start, offsets.end);
+        const short = snippet.length > 14 ? `${snippet.slice(0, 14)}…` : snippet;
+        this.el.patchCount.textContent = `Selektuar: "${short}"`;
+      } else {
+        this.updateBadge();
+      }
+    }
+  }
+
+  applyStyleToActiveBlock(styleDelta) {
+    const state = this.activeBlockState;
+    if (!state?.editorEl) return;
+    const ctx = this.callbacks.getCurrentContext();
+    if (!ctx?.viewport) return;
+
+    this.ensureBlockMetricsSampled(state);
+    const editorEl = state.editorEl;
+    const baseRun = this.getActiveBaseRun(state);
+    const prevSnapshot = state.currentLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
+    const linesRuns = extractLinesRunsFromBlockEditor(editorEl, baseRun);
+    const totalLen = linesRuns.reduce(
+      (sum, lr) => sum + lr.reduce((s, r) => s + r.text.length, 0),
+      0
+    );
+    const liveSel = getEditorSelectionOffsets(editorEl);
+    const sel = liveSel || this._savedSelection;
+
+    const deltaMarked = { ...styleDelta };
+    if (styleDelta.colorHex) deltaMarked._customColor = true;
+
+    let updatedLinesRuns;
+    if (sel && sel.end > sel.start && sel.end <= totalLen && totalLen > 0) {
+      // Partial selection (even 1 SINGLE letter!) -> style ONLY the selected characters across lines!
+      let pos = 0;
+      updatedLinesRuns = linesRuns.map((lr) => {
+        const lineLen = lr.reduce((s, r) => s + r.text.length, 0);
+        const lStart = pos;
+        const lEnd = pos + lineLen;
+        pos = lEnd;
+        if (lEnd <= sel.start || lStart >= sel.end) return lr;
+        return applyStyleToRunRange(
+          lr,
+          Math.max(0, sel.start - lStart),
+          Math.min(lineLen, sel.end - lStart),
+          deltaMarked
+        );
+      });
+
+      this.renderBlockLinesIntoEditor(editorEl, updatedLinesRuns, state, ctx.viewport.scale);
+      editorEl.focus();
+      restoreEditorSelectionOffsets(editorEl, sel.start, sel.end);
+      this._savedSelection = { start: sel.start, end: sel.end };
+    } else {
+      // Whole block style update
+      if (styleDelta.fontSize != null) state.pdfFontSize = styleDelta.fontSize;
+      if (styleDelta.colorHex != null) state.inkHex = styleDelta.colorHex;
+      if (styleDelta.fontKey != null) state.fontKey = styleDelta.fontKey;
+
+      updatedLinesRuns = linesRuns.map((lr) => lr.map((r) => ({ ...r, ...deltaMarked })));
+      this.renderBlockLinesIntoEditor(editorEl, updatedLinesRuns, state, ctx.viewport.scale);
+      if (sel) {
+        editorEl.focus();
+        restoreEditorSelectionOffsets(editorEl, sel.start, sel.end);
+      }
+    }
+
+    if (!state.isAdded) {
+      this.undoStack.push({
+        type: 'block-edit',
+        blockId: state.id,
+        prevLinesRuns: prevSnapshot,
+      });
+    }
+    this.syncBlockStateFromDom(state, false);
+    this.captureEditorSelection();
+  }
+
+  adjustSelectedSize(delta) {
+    const cur = parseFloat(this.el.sizeInput?.value) || this.selectedFontSize || 14;
+    const next = Math.max(6, Math.min(72, Math.round((cur + delta) * 10) / 10));
+    this.selectedFontSize = next;
+    if (this.el.sizeInput) this.el.sizeInput.value = String(next);
+    if (this.activeBlockState) {
+      this.applyStyleToActiveBlock({ fontSize: next });
+    }
+  }
+
+  getChangedCount() {
+    let cnt = 0;
+    for (const b of this.pageBlocks) {
+      if (b.modified || b.moved) cnt++;
+    }
+    for (const a of this.addedBlocks) {
+      if (a.modified) cnt++;
+    }
+    cnt += this.movedRegions.length;
+    return cnt;
+  }
+
+  updateBadge() {
+    const cnt = this.getChangedCount();
+    if (this.el.patchCount) {
+      if (cnt > 0) {
+        this.el.patchCount.textContent = `${cnt} ndryshim${cnt === 1 ? '' : 'e'}`;
+      } else if (this.tool === 'move') {
+        this.el.patchCount.textContent = 'Zvarrit tekst ose imazh';
+      } else if (this.tool === 'add-text') {
+        this.el.patchCount.textContent = 'Kliko për tekst të ri';
+      } else {
+        this.el.patchCount.textContent = 'Kliko kudo për editim';
+      }
+    }
+    if (this.el.undoBtn) this.el.undoBtn.disabled = this.undoStack.length === 0;
+    if (this.el.saveBtn) this.el.saveBtn.disabled = cnt === 0;
+  }
+
+  bindEvents() {
+    this.el.modeEditBtn?.addEventListener('click', () => this.setTool('edit-text'));
+    this.el.modeMoveBtn?.addEventListener('click', () => this.setTool('move'));
+    this.el.modeAddBtn?.addEventListener('click', () => this.setTool('add-text'));
+
+    this.el.addFontBtn?.addEventListener('click', () => this.el.customFontInput?.click());
+    this.el.customFontInput?.addEventListener('change', (e) => {
+      if (e.target.files?.[0]) {
+        this.installCustomFontFile(e.target.files[0]);
+        e.target.value = '';
+      }
+    });
+
+    this.el.sizeDecBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+    this.el.sizeIncBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+    this.el.sizeDecBtn?.addEventListener('click', () => this.adjustSelectedSize(-1));
+    this.el.sizeIncBtn?.addEventListener('click', () => this.adjustSelectedSize(1));
+
+    this.el.fontSelect?.addEventListener('change', () => {
+      this.selectedFontKey = this.el.fontSelect.value;
+      if (this.selectedFontKey in BUILTIN_FONTS) {
+        const faceMap = {
+          sans: 'LibrotekaDejaVuSans',
+          'sans-bold': 'LibrotekaDejaVuSansBold',
+          serif: 'LibrotekaDejaVuSerif',
+          mono: 'LibrotekaDejaVuMono',
+        };
+        fetchBuiltinFontBytes(this.selectedFontKey)
+          .then((b) => registerCssFontFace(faceMap[this.selectedFontKey], b))
+          .catch(() => {});
+      }
+      if (this.activeBlockState) {
+        this.applyStyleToActiveBlock({ fontKey: this.selectedFontKey });
+      }
+    });
+
+    const applySizeFromInput = () => {
+      const val = Math.max(6, Math.min(72, parseFloat(this.el.sizeInput.value) || 14));
+      this.selectedFontSize = val;
+      this.el.sizeInput.value = String(val);
+      if (this.activeBlockState) {
+        this.applyStyleToActiveBlock({ fontSize: val });
+      }
+    };
+    this.el.sizeInput?.addEventListener('change', () => {
+      setTimeout(() => applySizeFromInput(), 0);
+    });
+    this.el.sizeInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        setTimeout(() => applySizeFromInput(), 0);
+      }
+    });
+
+    this.el.colorSelect?.addEventListener('change', () => {
+      this.selectedColor = this.el.colorSelect.value;
+      if (this.activeBlockState) {
+        const resolved =
+          this.selectedColor === 'auto'
+            ? this.activeBlockState.originalInkHex || '#141414'
+            : this.selectedColor;
+        this.applyStyleToActiveBlock({ colorHex: resolved });
+      }
+    });
+
+    document.addEventListener('selectionchange', () => {
+      if (this.active && this.activeBlockState?.editorEl) {
+        this.captureEditorSelection();
+      }
+    });
+
+    this.el.undoBtn?.addEventListener('click', () => this.performUndo());
+    this.el.cancelBtn?.addEventListener('click', () => this.close());
+    this.el.saveBtn?.addEventListener('click', () => this.saveToPdf());
+    this.el.downloadBtn?.addEventListener('click', () => this.downloadCurrentPdf());
+
+    // Layer pointer handler:
+    //  - In 'add-text' mode: clicking empty space creates a new live editable & draggable text block
+    //  - In 'move' mode: dragging on non-text area (image/logo/diagram) draws a marquee & lifts a movable PNG cutout!
+    this.el.layer?.addEventListener('pointerdown', (e) => {
+      if (!this.active) return;
+      if (e.target !== this.el.layer) return;
+
+      if (this.tool === 'add-text') {
+        this.spawnAddedTextBlock(e);
+      } else if (this.tool === 'move') {
+        this.startRegionMarquee(e);
+      }
+    });
+  }
+
+  performUndo() {
+    const action = this.undoStack.pop();
+    if (!action) return;
+    const ctx = this.callbacks.getCurrentContext();
+    const scale = ctx?.viewport?.scale || 1;
+
+    if (action.type === 'block-edit') {
+      const state = this.pageBlocks.find((b) => b.id === action.blockId);
+      if (state && state.editorEl) {
+        state.currentLinesRuns = action.prevLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
+        state.modified = !linesRunsEqual(state.currentLinesRuns, state.originalLinesRuns);
+        this.renderBlockLinesIntoEditor(state.editorEl, state.currentLinesRuns, state, scale);
+        this.applyBlockVisualState(state);
+      }
+    } else if (action.type === 'block-move') {
+      const state =
+        this.pageBlocks.find((b) => b.id === action.blockId) ||
+        this.addedBlocks.find((b) => b.id === action.blockId);
+      if (state) {
+        state.offsetX = action.prevOffsetX;
+        state.offsetY = action.prevOffsetY;
+        state.moved = Math.hypot(state.offsetX, state.offsetY) > 1;
+        this.applyBlockVisualState(state);
+      }
+    } else if (action.type === 'added-block') {
+      const idx = this.addedBlocks.findIndex((b) => b.id === action.blockId);
+      if (idx !== -1) {
+        const [removed] = this.addedBlocks.splice(idx, 1);
+        removed.wrapEl?.remove();
+        if (this.activeBlockState === removed) this.activeBlockState = null;
+      }
+    } else if (action.type === 'region-add') {
+      const idx = this.movedRegions.findIndex((r) => r.id === action.regionId);
+      if (idx !== -1) {
+        const [removed] = this.movedRegions.splice(idx, 1);
+        removed.ghostEl?.remove();
+        removed.dragEl?.remove();
+      }
+    } else if (action.type === 'region-move') {
+      const reg = this.movedRegions.find((r) => r.id === action.regionId);
+      if (reg) {
+        reg.offsetX = action.prevOffsetX;
+        reg.offsetY = action.prevOffsetY;
+        if (reg.dragEl) {
+          reg.dragEl.style.left = `${(reg.origLeft + reg.offsetX).toFixed(1)}px`;
+          reg.dragEl.style.top = `${(reg.origTop + reg.offsetY).toFixed(1)}px`;
+        }
+      }
+    }
+
+    this.updateBadge();
+  }
+
+  open() {
+    this.active = true;
+    this.tool = 'edit-text';
+    this.pageBlocks = [];
+    this.addedBlocks = [];
+    this.movedRegions = [];
+    this.undoStack = [];
+    this.activeBlockState = null;
+    this._savedSelection = null;
+
+    this.el.toolbar.hidden = false;
+    this.el.layer.hidden = false;
+    this.refreshFontSelectOptions();
+    if (this.el.colorSelect) {
+      this.el.colorSelect.value = 'auto';
+      this.selectedColor = 'auto';
+    }
+    this.setTool('edit-text', false);
+    this.renderOverlay();
+
+    fetchBuiltinFontBytes('sans')
+      .then((b) => registerCssFontFace('LibrotekaDejaVuSans', b))
+      .catch(() => {});
+  }
+
+  close() {
+    this.active = false;
+    this.pageBlocks = [];
+    this.addedBlocks = [];
+    this.movedRegions = [];
+    this.undoStack = [];
+    this.activeBlockState = null;
+    this._savedSelection = null;
+    this.el.toolbar.hidden = true;
+    this.el.layer.hidden = true;
+    this.el.layer.innerHTML = '';
+    this.callbacks.onExit?.();
+  }
+
+  closeInlineInput() {
+    // Compatibility no-op called by reader.js on page navigation; blur active element cleanly
+    if (this.activeBlockState?.editorEl) {
+      this.activeBlockState.editorEl.blur();
+    }
+  }
+
+  setTool(tool, keepBlocks = true) {
+    this.tool = tool;
+    this.el.modeEditBtn?.classList.toggle('active', tool === 'edit-text');
+    this.el.modeMoveBtn?.classList.toggle('active', tool === 'move');
+    this.el.modeAddBtn?.classList.toggle('active', tool === 'add-text');
+    this.el.layer.classList.toggle('move-mode', tool === 'move');
+    this.el.layer.classList.toggle('add-mode', tool === 'add-text');
+
+    // Toggle contentEditable when entering/leaving Move mode so dragging anywhere on a text block works cleanly!
+    const editable = tool !== 'move';
+    for (const blk of [...this.pageBlocks, ...this.addedBlocks]) {
+      if (blk.editorEl) {
+        blk.editorEl.contentEditable = editable ? 'true' : 'false';
+      }
+    }
+
+    if (!keepBlocks) return;
+    this.updateBadge();
+  }
+
+  /**
+   * Render ALL editable text blocks across the entire page simultaneously!
+   */
+  renderOverlay() {
+    if (!this.active) return;
+    const ctx = this.callbacks.getCurrentContext();
+    const layer = this.el.layer;
+    layer.innerHTML = '';
+    this.pageBlocks = [];
+    this.addedBlocks = [];
+    this.movedRegions = [];
+    this.undoStack = [];
+    this.activeBlockState = null;
+
+    if (!ctx?.viewport || !ctx?.textContent) {
+      this.updateBadge();
+      return;
+    }
+
+    const maxW = ctx.cropTransform?.displayWidth || ctx.viewport.width;
+    const maxH = ctx.cropTransform?.displayHeight || ctx.viewport.height;
+    layer.style.width = `${Math.floor(maxW)}px`;
+    layer.style.height = `${Math.floor(maxH)}px`;
+
+    const blocks = buildEditableBlocks(ctx.textContent, ctx.viewport, ctx.cropTransform, ctx.pdfPageObj);
+    const frag = document.createDocumentFragment();
+
+    for (const blk of blocks) {
+      const initialLinesRuns = blk.lines.map((ln) =>
+        mergeAdjacentRuns(
+          (ln.itemRuns && ln.itemRuns.length ? ln.itemRuns : [{ text: ln.text, pdfFontSize: ln.pdfFontSize }]).map(
+            (ir) => ({
+              text: ir.text,
+              fontSize: ir.pdfFontSize,
+              colorHex: '#141414',
+              fontKey: 'auto',
+            })
+          )
+        )
+      );
+
+      const state = {
+        id: blk.id,
+        isAdded: false,
+        pageNum: ctx.pageNum,
+        origLines: blk.lines,
+        origLeft: blk.left,
+        origTop: blk.top,
+        origWidth: blk.width,
+        origHeight: blk.height,
+        lineStepCss: blk.lineStepCss,
+        offsetX: 0,
+        offsetY: 0,
+        pdfFontSize: blk.pdfFontSize,
+        originalFontSize: blk.pdfFontSize,
+        fontProfile: blk.fontProfile,
+        pdfJsFontName: blk.pdfJsFontName,
+        detectedFontKey: blk.fontKey,
+        fontKey: 'auto',
+        horizScale: blk.horizScale || 1,
+        previewScale: 1,
+        bgHex: '#ffffff',
+        inkHex: '#141414',
+        originalInkHex: '#141414',
+        visualAscentPdf: 0,
+        metricsSampled: false,
+        modified: false,
+        moved: false,
+        originalLinesRuns: initialLinesRuns.map((lr) => lr.map((r) => ({ ...r }))),
+        currentLinesRuns: initialLinesRuns.map((lr) => lr.map((r) => ({ ...r }))),
+        ghostEl: null,
+        wrapEl: null,
+        editorEl: null,
+      };
+
+      this.mountBlockDom(state, frag, ctx.viewport.scale);
+      this.pageBlocks.push(state);
+    }
+
+    layer.appendChild(frag);
+    this.updateBadge();
+    this.warmUpAutoMatchedPageFonts();
+  }
+
+  /**
+   * 1. Extract & verify/repair the PDF's OWN embedded TrueType fonts (including /ToUnicode -> cmap synthesis!)
+   *    and TRUE /FontDescriptor /Flags directly from the current page for 100% pixel-identical live editing!
+   * 2. Simultaneously pre-fetch & offline-cache exact matching Fontsource TTFs for full-alphabet coverage!
+   */
+  warmUpAutoMatchedPageFonts() {
+    const refreshBlockFontDom = (blk) => {
+      if (!blk?.editorEl || !this.active) return;
+      const st = this.getFontVisualStyle(blk.fontKey || 'auto', blk);
+      blk.editorEl.style.fontFamily = st.cssFamily;
+      blk.editorEl.style.fontWeight = st.cssWeight;
+      blk.editorEl.style.fontStyle = st.cssStyle;
+      for (const span of blk.editorEl.querySelectorAll('span[data-pdf-font="auto"]')) {
+        span.style.fontFamily = st.cssFamily;
+        span.style.fontWeight = st.cssWeight;
+        span.style.fontStyle = st.cssStyle;
+      }
+    };
+
+    // Layer A: Extract the book's OWN embedded fonts + true /FontDescriptor /Flags from the current PDF page
+    const ctx = this.callbacks.getCurrentContext();
+    const targetPageNum = ctx?.pageNum || 1;
+    const blocksSnapshot = [...this.pageBlocks];
+    (async () => {
+      try {
+        const [{ PDFLib, fontkit }, rawBuf] = await Promise.all([
+          ensurePdfLibAndFontkit(),
+          this.callbacks.getCurrentPdfBuffer(),
+        ]);
+        if (!this.active || !rawBuf || !PDFLib) return;
+        const pdfLibDoc = await PDFLib.PDFDocument.load(new Uint8Array(rawBuf), {
+          ignoreEncryption: true,
+        });
+        const pdfPage = pdfLibDoc.getPage(targetPageNum - 1);
+        if (!pdfPage || !this.active) return;
+
+        const pageFonts = inspectPageFonts(pdfPage, PDFLib, fontkit);
+        for (const pf of pageFonts) {
+          if (pf.usableFontBytes) {
+            const safeId = `${targetPageNum}_${pf.resName}_${pf.normKey.slice(0, 18)}`.replace(/[^a-zA-Z0-9_]/g, '');
+            const faceName = `LibrotekaEmb_${safeId}`;
+            const ok = await registerCssFontFace(faceName, pf.usableFontBytes, {
+              weight: pf.isBold ? '700' : '400',
+              style: pf.isItalic ? 'italic' : 'normal',
+            });
+            if (ok) pf.cssFaceName = faceName;
+          }
+        }
+
+        if (!this.active) return;
+        for (const blk of blocksSnapshot) {
+          const prof = blk.fontProfile || {};
+          const targetNorm = (prof.cleanName || '')
+            .replace(/[-_](Identity-[HV]|WinAnsi|MacRoman)$/i, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, '');
+          const matched =
+            (targetNorm &&
+              pageFonts.find(
+                (f) =>
+                  f.normKey === targetNorm ||
+                  (f.rawBase && f.rawBase === prof.realPdfName) ||
+                  (targetNorm.length >= 5 &&
+                    f.normKey.length >= 5 &&
+                    (f.normKey.includes(targetNorm) || targetNorm.includes(f.normKey)))
+              )) ||
+            pageFonts.find(
+              (f) =>
+                f.isMono === Boolean(prof.isMono) &&
+                f.isSerif === Boolean(prof.isSerif) &&
+                f.isBold === Boolean(prof.isBold) &&
+                f.isItalic === Boolean(prof.isItalic)
+            ) ||
+            null;
+          if (!matched) continue;
+
+          // Enrich live block profile with TRUE PDF /FontDescriptor /Flags
+          blk.fontProfile = {
+            ...prof,
+            isMono: matched.isMono,
+            isSerif: matched.isSerif,
+            isBold: matched.isBold,
+            isItalic: matched.isItalic,
+            cleanName: prof.cleanName || matched.cleanBase || '',
+          };
+          blk.detectedFontKey = matched.isMono
+            ? 'mono'
+            : matched.isSerif
+              ? 'serif'
+              : matched.isBold
+                ? 'sans-bold'
+                : 'sans';
+          if (matched.cssFaceName) {
+            blk.embeddedCssFaceName = matched.cssFaceName;
+          }
+          refreshBlockFontDom(blk);
+        }
+      } catch {
+        // Non-fatal: Fontsource & DejaVu layers still apply
+      }
+    })();
+
+    // Layer B: Pre-fetch & permanently cache exact matching Fontsource TTFs for full-alphabet coverage
+    const seen = new Map();
+    for (const blk of blocksSnapshot) {
+      const spec = blk.fontProfile?.sourceSpec;
+      if (!spec?.slug) continue;
+      const key = `${spec.slug}:${spec.weight}:${spec.style}`;
+      if (!seen.has(key)) seen.set(key, { spec, blocks: [] });
+      seen.get(key).blocks.push(blk);
+    }
+
+    for (const { spec, blocks } of seen.values()) {
+      fetchAutoMatchedFontBytes(spec, 'latin')
+        .then((rec) => {
+          if (!rec?.cssFaceName || !this.active) return;
+          for (const blk of blocks) {
+            blk.autoCssFaceName = rec.cssFaceName;
+            refreshBlockFontDom(blk);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  mountBlockDom(state, parentContainer, viewportScale) {
+    // 1. Background cover ghost (hidden until the block is modified or moved!)
+    if (!state.isAdded) {
+      const ghost = document.createElement('div');
+      ghost.className = 'pdf-block-ghost';
+      ghost.hidden = true;
+      ghost.style.left = `${(state.origLeft - 1).toFixed(1)}px`;
+      ghost.style.top = `${(state.origTop - 1).toFixed(1)}px`;
+      ghost.style.width = `${(state.origWidth + 2).toFixed(1)}px`;
+      ghost.style.height = `${(state.origHeight + 2).toFixed(1)}px`;
+      state.ghostEl = ghost;
+      parentContainer.appendChild(ghost);
+    }
+
+    // 2. Draggable + live editable block wrapper
+    const wrap = document.createElement('div');
+    wrap.className = `pdf-block-wrap${state.isAdded ? ' is-added is-modified' : ''}`;
+    wrap.dataset.blockId = state.id;
+    wrap.style.left = `${state.origLeft.toFixed(1)}px`;
+    wrap.style.top = `${state.origTop.toFixed(1)}px`;
+    wrap.style.minWidth = `${Math.max(24, state.origWidth + 2).toFixed(1)}px`;
+    wrap.style.minHeight = `${Math.max(14, state.origHeight).toFixed(1)}px`;
+
+    // Drag handle (always works in Edit mode on hover/focus; entire block drags in Move mode)
+    const handle = document.createElement('button');
+    handle.type = 'button';
+    handle.className = 'pdf-block-handle';
+    handle.title = 'Zvarrit për ta lëvizur';
+    handle.setAttribute('aria-label', 'Lëviz tekstin');
+    handle.textContent = '✥';
+
+    const editor = document.createElement('div');
+    editor.className = 'pdf-block-editor';
+    editor.contentEditable = this.tool === 'move' ? 'false' : 'true';
+    editor.spellcheck = false;
+    editor.setAttribute('role', 'textbox');
+    editor.setAttribute('aria-multiline', state.origLines?.length > 1 ? 'true' : 'false');
+    editor.dataset.placeholder = state.isAdded ? 'Shkruaj tekstin...' : '';
+
+    const st = this.getFontVisualStyle(state.fontKey || 'auto', state);
+    editor.style.fontFamily = st.cssFamily;
+    editor.style.fontWeight = st.cssWeight;
+    editor.style.fontStyle = st.cssStyle;
+    editor.style.fontSize = `${(state.pdfFontSize * viewportScale * (state.previewScale || 1)).toFixed(2)}px`;
+    editor.style.lineHeight =
+      state.origLines?.length > 1
+        ? `${(state.lineStepCss / Math.max(8, state.pdfFontSize * viewportScale)).toFixed(3)}`
+        : '1.08';
+
+    this.renderBlockLinesIntoEditor(editor, state.currentLinesRuns, state, viewportScale);
+
+    wrap.appendChild(handle);
+    wrap.appendChild(editor);
+    parentContainer.appendChild(wrap);
+
+    state.wrapEl = wrap;
+    state.editorEl = editor;
+
+    // Focus -> sync toolbar & sample original colors lazily (update styles IN-PLACE so first-click caret is never lost!)
+    editor.addEventListener('focus', () => {
+      this.activeBlockState = state;
+      const wasSampled = state.metricsSampled;
+      this.ensureBlockMetricsSampled(state);
+      if (!wasSampled && !state.modified && !state.isAdded) {
+        const ctx = this.callbacks.getCurrentContext();
+        const scale = ctx?.viewport?.scale || 1;
+        const pScale = state.previewScale || 1;
+        for (const span of editor.querySelectorAll('span[data-pdf-size]')) {
+          const sz = parseFloat(span.dataset.pdfSize) || state.pdfFontSize;
+          span.dataset.pdfColor = state.inkHex;
+          span.style.color = state.inkHex;
+          span.style.fontSize = `${(sz * scale * pScale).toFixed(2)}px`;
+        }
+      }
+      if (!this.customFonts.has(this.selectedFontKey)) {
+        this.selectedFontKey = state.fontKey || 'auto';
+        if (this.el.fontSelect) this.el.fontSelect.value = this.selectedFontKey;
+      }
+      this.selectedFontSize = state.pdfFontSize;
+      if (this.el.sizeInput) this.el.sizeInput.value = String(Math.round(state.pdfFontSize * 10) / 10);
+      if (this.el.colorSelect) {
+        this.el.colorSelect.value = 'auto';
+        this.selectedColor = 'auto';
+      }
+    });
+
+    editor.addEventListener('input', () => {
+      this.syncBlockStateFromDom(state, true);
+    });
+    editor.addEventListener('mouseup', () => this.captureEditorSelection());
+    editor.addEventListener('keyup', () => this.captureEditorSelection());
+    editor.addEventListener('beforeinput', (e) => {
+      // Allow Enter/new lines inside multi-line paragraphs, block accidental Enter inside single-line boxes when sizeInput just submitted
+      if (
+        (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') &&
+        state.origLines?.length <= 1 &&
+        !state.isAdded
+      ) {
+        e.preventDefault();
+      }
+    });
+    editor.addEventListener('paste', (e) => {
+      e.preventDefault();
+      const text = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+      const cleaned = state.origLines?.length > 1 ? text : text.replace(/[\r\n]+/g, ' ');
+      document.execCommand('insertText', false, cleaned);
+    });
+    editor.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        editor.blur();
+      }
+    });
+
+    // Drag-to-move wiring: handle always drags; whole wrap drags in Move mode!
+    const startDrag = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.ensureBlockMetricsSampled(state);
+      this.activeBlockState = state;
+
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+      const startOffX = state.offsetX;
+      const startOffY = state.offsetY;
+      let dragged = false;
+
+      wrap.classList.add('is-dragging');
+      if (state.ghostEl && !state.isAdded) state.ghostEl.hidden = false;
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startClientX;
+        const dy = ev.clientY - startClientY;
+        if (!dragged && Math.hypot(dx, dy) > 2) dragged = true;
+        state.offsetX = startOffX + dx;
+        state.offsetY = startOffY + dy;
+        state.moved = Math.hypot(state.offsetX, state.offsetY) > 1;
+        this.applyBlockVisualState(state);
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        wrap.classList.remove('is-dragging');
+        if (dragged) {
+          this.undoStack.push({
+            type: 'block-move',
+            blockId: state.id,
+            prevOffsetX: startOffX,
+            prevOffsetY: startOffY,
+          });
+        }
+        this.applyBlockVisualState(state);
+        this.updateBadge();
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    };
+
+    handle.addEventListener('pointerdown', startDrag);
+    wrap.addEventListener('pointerdown', (e) => {
+      if (this.tool === 'move' && e.target !== handle) {
+        startDrag(e);
+      }
+    });
+  }
+
+  /**
+   * Add a brand-new live editable & draggable text block where the user clicked in "+ Shto tekst" mode.
+   */
+  spawnAddedTextBlock(e) {
+    const ctx = this.callbacks.getCurrentContext();
+    if (!ctx?.viewport) return;
+
+    const rect = this.el.layer.getBoundingClientRect();
+    const cssX = Math.max(4, e.clientX - rect.left);
+    const cssY = Math.max(4, e.clientY - rect.top);
+    const maxW = ctx.cropTransform?.displayWidth || ctx.viewport.width;
+    const maxH = ctx.cropTransform?.displayHeight || ctx.viewport.height;
+    const sizePt = this.selectedFontSize || 14;
+    const cssFontH = sizePt * ctx.viewport.scale;
+
+    const sampled = sampleLineMetricsFromCanvas(
+      ctx.canvas,
+      cssX,
+      Math.max(4, cssY - cssFontH * 0.85),
+      100,
+      cssFontH * 1.2,
+      Math.max(cssFontH, cssY),
+      maxW,
+      maxH,
+      ctx.viewport.scale
+    );
+
+    const inkHex = this.selectedColor === 'auto' ? sampled.inkHex : this.selectedColor;
+    const fontKey = this.selectedFontKey || 'auto';
+
+    const state = {
+      id: `add-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      isAdded: true,
+      pageNum: ctx.pageNum,
+      origLines: [
+        {
+          left: cssX,
+          top: Math.max(4, cssY - cssFontH * 0.85),
+          baselineY: Math.max(cssFontH, cssY),
+          width: 120,
+          height: cssFontH * 1.2,
+          fontH: cssFontH,
+          pdfFontSize: sizePt,
+        },
+      ],
+      origLeft: cssX,
+      origTop: Math.max(4, cssY - cssFontH * 0.85),
+      origWidth: 120,
+      origHeight: cssFontH * 1.2,
+      lineStepCss: cssFontH * 1.32,
+      offsetX: 0,
+      offsetY: 0,
+      pdfFontSize: sizePt,
+      originalFontSize: sizePt,
+      fontProfile: { fontKey: 'sans', isBold: false, isItalic: false, isSerif: false, isMono: false },
+      pdfJsFontName: '',
+      detectedFontKey: 'sans',
+      fontKey,
+      horizScale: 1,
+      previewScale: 1,
+      bgHex: sampled.bgHex,
+      inkHex,
+      originalInkHex: sampled.inkHex,
+      visualAscentPdf: 0,
+      metricsSampled: true,
+      modified: false,
+      moved: false,
+      originalLinesRuns: [[]],
+      currentLinesRuns: [[]],
+      ghostEl: null,
+      wrapEl: null,
+      editorEl: null,
+    };
+
+    this.mountBlockDom(state, this.el.layer, ctx.viewport.scale);
+    this.addedBlocks.push(state);
+    this.undoStack.push({ type: 'added-block', blockId: state.id });
+    this.activeBlockState = state;
+    this.updateBadge();
+
+    setTimeout(() => {
+      state.editorEl?.focus();
+    }, 10);
+  }
+
+  /**
+   * In "✥ Lëviz" mode, dragging on a non-text area (image, logo, diagram, graphic) draws a marquee
+   * and lifts a crisp full-DPR movable PNG cutout that can be dragged anywhere on the page!
+   */
+  startRegionMarquee(e) {
+    e.preventDefault();
+    const ctx = this.callbacks.getCurrentContext();
+    if (!ctx?.viewport || !ctx?.canvas) return;
+
+    const layerRect = this.el.layer.getBoundingClientRect();
+    const startX = Math.max(0, e.clientX - layerRect.left);
+    const startY = Math.max(0, e.clientY - layerRect.top);
+
+    const marquee = document.createElement('div');
+    marquee.className = 'pdf-move-marquee';
+    marquee.style.left = `${startX}px`;
+    marquee.style.top = `${startY}px`;
+    marquee.style.width = '0px';
+    marquee.style.height = '0px';
+    this.el.layer.appendChild(marquee);
+
+    let box = { left: startX, top: startY, width: 0, height: 0 };
+
+    const onMove = (ev) => {
+      const curX = Math.max(0, Math.min(layerRect.width, ev.clientX - layerRect.left));
+      const curY = Math.max(0, Math.min(layerRect.height, ev.clientY - layerRect.top));
+      box = {
+        left: Math.min(startX, curX),
+        top: Math.min(startY, curY),
+        width: Math.abs(curX - startX),
+        height: Math.abs(curY - startY),
+      };
+      marquee.style.left = `${box.left.toFixed(1)}px`;
+      marquee.style.top = `${box.top.toFixed(1)}px`;
+      marquee.style.width = `${box.width.toFixed(1)}px`;
+      marquee.style.height = `${box.height.toFixed(1)}px`;
+    };
+
+    const onUp = async () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      marquee.remove();
+
+      if (box.width < 16 || box.height < 16) return;
+
+      const maxW = ctx.cropTransform?.displayWidth || ctx.viewport.width;
+      const maxH = ctx.cropTransform?.displayHeight || ctx.viewport.height;
+      const cutout = await captureCanvasRegionCutout(
+        ctx.canvas,
+        box.left,
+        box.top,
+        box.width,
+        box.height,
+        maxW,
+        maxH
+      );
+      if (!cutout) return;
+
+      const region = {
+        id: `reg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        pageNum: ctx.pageNum,
+        origLeft: box.left,
+        origTop: box.top,
+        width: box.width,
+        height: box.height,
+        offsetX: 0,
+        offsetY: 0,
+        bgHex: cutout.bgHex,
+        pngBytes: cutout.pngBytes,
+        dataUrl: cutout.dataUrl,
+        ghostEl: null,
+        dragEl: null,
+      };
+
+      this.mountMovedRegionDom(region);
+      this.movedRegions.push(region);
+      this.undoStack.push({ type: 'region-add', regionId: region.id });
+      this.updateBadge();
+      this.callbacks.notify('Zona u kap! Zvarrite kudo mbi faqen PDF.', 'info');
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  mountMovedRegionDom(region) {
+    const ghost = document.createElement('div');
+    ghost.className = 'pdf-block-ghost';
+    ghost.style.left = `${region.origLeft.toFixed(1)}px`;
+    ghost.style.top = `${region.origTop.toFixed(1)}px`;
+    ghost.style.width = `${region.width.toFixed(1)}px`;
+    ghost.style.height = `${region.height.toFixed(1)}px`;
+    ghost.style.backgroundColor = region.bgHex;
+
+    const dragEl = document.createElement('div');
+    dragEl.className = 'pdf-moved-region';
+    dragEl.style.left = `${region.origLeft.toFixed(1)}px`;
+    dragEl.style.top = `${region.origTop.toFixed(1)}px`;
+    dragEl.style.width = `${region.width.toFixed(1)}px`;
+    dragEl.style.height = `${region.height.toFixed(1)}px`;
+
+    const img = document.createElement('img');
+    img.src = region.dataUrl;
+    img.alt = 'Zonë e lëvizshme PDF';
+    img.draggable = false;
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'pdf-region-remove-btn';
+    delBtn.title = 'Anulo lëvizjen e kësaj zone';
+    delBtn.textContent = '×';
+    delBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.movedRegions = this.movedRegions.filter((r) => r.id !== region.id);
+      ghost.remove();
+      dragEl.remove();
+      this.updateBadge();
+    });
+
+    dragEl.appendChild(img);
+    dragEl.appendChild(delBtn);
+
+    dragEl.addEventListener('pointerdown', (e) => {
+      if (e.target === delBtn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const prevOffX = region.offsetX;
+      const prevOffY = region.offsetY;
+      let dragged = false;
+
+      dragEl.classList.add('is-dragging');
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!dragged && Math.hypot(dx, dy) > 2) dragged = true;
+        region.offsetX = prevOffX + dx;
+        region.offsetY = prevOffY + dy;
+        dragEl.style.left = `${(region.origLeft + region.offsetX).toFixed(1)}px`;
+        dragEl.style.top = `${(region.origTop + region.offsetY).toFixed(1)}px`;
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        dragEl.classList.remove('is-dragging');
+        if (dragged) {
+          this.undoStack.push({
+            type: 'region-move',
+            regionId: region.id,
+            prevOffsetX: prevOffX,
+            prevOffsetY: prevOffY,
+          });
+          this.updateBadge();
+        }
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+
+    this.el.layer.appendChild(ghost);
+    this.el.layer.appendChild(dragEl);
+    region.ghostEl = ghost;
+    region.dragEl = dragEl;
+  }
+
+  /**
+   * Resolve the highest-fidelity embedded PDF font for a given run context.
+   */
+  async resolveBestPdfFontForPatch(pdfLibDoc, pdfPage, PDFLib, patch, textToDraw, fontCache, pageFontsCache) {
+    const requestedKey = patch.fontKey || 'auto';
+
+    if (this.customFonts.has(requestedKey)) {
+      const font = await this.embedCachedCustomFont(pdfLibDoc, requestedKey, fontCache);
+      if (font) {
+        return { font, calibratedSize: calibrateFontSizeToOriginal(font, patch, patch.pdfFontSize) };
+      }
+    }
+
+    if (requestedKey !== 'auto' && requestedKey in BUILTIN_FONTS) {
+      const font = await this.embedCachedBuiltinFont(pdfLibDoc, PDFLib, requestedKey, fontCache);
+      return { font, calibratedSize: calibrateFontSizeToOriginal(font, patch, patch.pdfFontSize) };
+    }
+
+    const pageIdx = pdfPage ? pdfLibDoc.getPages().indexOf(pdfPage) : 0;
+    if (!pageFontsCache.has(pageIdx)) {
+      pageFontsCache.set(pageIdx, inspectPageFonts(pdfPage, PDFLib, window.fontkit || null));
+    }
+    const pageFonts = pageFontsCache.get(pageIdx) || [];
+    const profile = patch.fontProfile || { fontKey: patch.detectedFontKey || 'sans' };
+    const targetNorm = (profile.cleanName || '')
+      .replace(/[-_](Identity-[HV]|WinAnsi|MacRoman)$/i, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+
+    // Locate the matching page font entry by EXACT real name first, then by flags/style
+    const matchedPageFont =
+      (targetNorm &&
+        pageFonts.find(
+          (f) =>
+            f.normKey === targetNorm ||
+            (f.rawBase && f.rawBase === profile.realPdfName) ||
+            (targetNorm.length >= 5 &&
+              f.normKey.length >= 5 &&
+              (f.normKey.includes(targetNorm) || targetNorm.includes(f.normKey)))
+        )) ||
+      pageFonts.find(
+        (f) =>
+          f.isMono === Boolean(profile.isMono) &&
+          f.isSerif === Boolean(profile.isSerif) &&
+          f.isBold === Boolean(profile.isBold) &&
+          f.isItalic === Boolean(profile.isItalic)
+      ) ||
+      null;
+
+    // Enrich profile with TRUE PDF /FontDescriptor /Flags (Bit 2=Serif, Bit 7=Italic, FontWeight>=600=Bold)!
+    const enrichedProfile = {
+      ...profile,
+      isMono: matchedPageFont ? matchedPageFont.isMono : Boolean(profile.isMono),
+      isSerif: matchedPageFont ? matchedPageFont.isSerif : Boolean(profile.isSerif),
+      isBold: matchedPageFont ? matchedPageFont.isBold : Boolean(profile.isBold),
+      isItalic: matchedPageFont ? matchedPageFont.isItalic : Boolean(profile.isItalic),
+      cleanName: profile.cleanName || matchedPageFont?.cleanBase || '',
+    };
+
+    // Priority 1: Reuse the PDF's own verified/repaired embedded TrueType font (100% pixel-identical original book font!)
+    const embeddedCandidate = matchedPageFont?.usableFontBytes || matchedPageFont?.rawFontBytes;
+    if (embeddedCandidate) {
+      const cacheKey = `orig-emb-${pageIdx}-${matchedPageFont.resName}`;
+      try {
+        if (!fontCache[cacheKey]) {
+          fontCache[cacheKey] = await pdfLibDoc.embedFont(embeddedCandidate, {
+            subset: true,
+          });
+        }
+        if (fontSupportsAllGlyphs(fontCache[cacheKey], textToDraw)) {
+          return {
+            font: fontCache[cacheKey],
+            calibratedSize: calibrateFontSizeToOriginal(fontCache[cacheKey], patch, patch.pdfFontSize),
+          };
+        }
+      } catch {
+        // Subsetted or non-standard cmap embedded font -> continue to Priority 2 (exact Fontsource TTF!)
+      }
+    }
+
+    // Priority 2: Auto-fetched EXACT matching .ttf from Fontsource/jsDelivr (cached permanently offline in IndexedDB!)
+    const sourceSpec = enrichedProfile.sourceSpec || parseFontNameToSourceSpec(enrichedProfile.cleanName);
+    if (sourceSpec?.slug) {
+      for (const subset of ['latin', 'latin-ext']) {
+        const rec = await fetchAutoMatchedFontBytes(sourceSpec, subset);
+        if (!rec?.bytes) continue;
+        const autoKey = `auto-ttf-${rec.cssFaceName}`;
+        try {
+          if (!fontCache[autoKey]) {
+            fontCache[autoKey] = await pdfLibDoc.embedFont(rec.bytes, { subset: true });
+          }
+          if (fontSupportsAllGlyphs(fontCache[autoKey], textToDraw)) {
+            return {
+              font: fontCache[autoKey],
+              calibratedSize: calibrateFontSizeToOriginal(fontCache[autoKey], patch, patch.pdfFontSize),
+            };
+          }
+        } catch {
+          // try next subset or fallback
+        }
+      }
+    }
+
+    // Priority 3: Exact matching PDF StandardFont (TimesRoman / Helvetica / Courier + Bold/Italic)
+    // using the TRUE Serif/Bold/Italic flags from commonObjs + /FontDescriptor /Flags!
+    const stdName = mapProfileToStandardFontName(enrichedProfile, enrichedProfile.cleanName);
+    const stdCacheKey = `std-${stdName}`;
+    try {
+      if (!fontCache[stdCacheKey]) {
+        const enumVal = PDFLib.StandardFonts[stdName] || PDFLib.StandardFonts.Helvetica;
+        fontCache[stdCacheKey] = await pdfLibDoc.embedFont(enumVal);
+      }
+      if (fontSupportsAllGlyphs(fontCache[stdCacheKey], textToDraw)) {
+        return {
+          font: fontCache[stdCacheKey],
+          calibratedSize: calibrateFontSizeToOriginal(fontCache[stdCacheKey], patch, patch.pdfFontSize),
+        };
+      }
+    } catch {
+      // continue to DejaVu Unicode TTF
+    }
+
+    // Priority 4: Vendored Full-Unicode DejaVu TTF matching true Serif / Bold / Mono / Sans!
+    const fallbackKey = enrichedProfile.isMono
+      ? 'mono'
+      : enrichedProfile.isSerif
+        ? 'serif'
+        : enrichedProfile.isBold
+          ? 'sans-bold'
+          : 'sans';
+    const unicodeFont = await this.embedCachedBuiltinFont(pdfLibDoc, PDFLib, fallbackKey, fontCache);
+    return {
+      font: unicodeFont,
+      calibratedSize: calibrateFontSizeToOriginal(unicodeFont, patch, patch.pdfFontSize),
+    };
+  }
+
+  async embedCachedCustomFont(pdfLibDoc, fontKey, fontCache) {
+    if (fontCache[fontKey]) return fontCache[fontKey];
+    const cf = this.customFonts.get(fontKey);
+    if (!cf) return null;
+    try {
+      const embedded = await pdfLibDoc.embedFont(cf.bytes, { subset: true });
+      fontCache[fontKey] = embedded;
+      return embedded;
+    } catch (err) {
+      console.warn('Custom font embed fallback:', err);
+      return null;
+    }
+  }
+
+  async embedCachedBuiltinFont(pdfLibDoc, PDFLib, fontKey, fontCache) {
+    const key = fontKey in BUILTIN_FONTS ? fontKey : 'sans';
+    if (fontCache[key]) return fontCache[key];
+    const spec = BUILTIN_FONTS[key];
+    try {
+      const bytes = await fetchBuiltinFontBytes(key);
+      const embedded = await pdfLibDoc.embedFont(bytes, { subset: true });
+      fontCache[key] = embedded;
+      return embedded;
+    } catch (err) {
+      console.warn('Unicode TTF load fallback to StandardFonts:', err);
+      const stdName = PDFLib.StandardFonts[spec.stdFallback] || PDFLib.StandardFonts.Helvetica;
+      const embedded = await pdfLibDoc.embedFont(stdName);
+      fontCache[key] = embedded;
+      return embedded;
+    }
+  }
+
+  /**
+   * Permanently save ALL edited blocks, moved text blocks, moved image regions, and added text
+   * directly into the real .pdf binary in one atomic save!
+   */
+  async saveToPdf() {
+    // Flush any live DOM edits on currently focused block
+    if (this.activeBlockState) {
+      this.syncBlockStateFromDom(this.activeBlockState, false);
+    }
+
+    const changedBlocks = this.pageBlocks.filter((b) => b.modified || b.moved);
+    const validAdded = this.addedBlocks.filter((a) => a.modified);
+    const totalChanges = changedBlocks.length + validAdded.length + this.movedRegions.length;
+
+    if (!totalChanges) {
+      this.callbacks.notify('Nuk ke bërë ende ndryshime në këtë faqe.', 'info');
+      return;
+    }
+
+    const ctx = this.callbacks.getCurrentContext();
+    if (!ctx?.viewport) return;
+
+    this.el.saveBtn.disabled = true;
+    this.el.saveBtn.textContent = 'Duke ruajtur PDF...';
+
+    try {
+      const { PDFLib, fontkit } = await ensurePdfLibAndFontkit();
+      const rawBuf = await this.callbacks.getCurrentPdfBuffer();
+      if (!rawBuf) throw new Error('Skedari PDF nuk u gjet.');
+
+      const pdfLibDoc = await PDFLib.PDFDocument.load(new Uint8Array(rawBuf), {
+        ignoreEncryption: true,
+      });
+      if (fontkit) pdfLibDoc.registerFontkit(fontkit);
+
+      const fontCache = {};
+      const pageFontsCache = new Map();
+      const offX = ctx.cropTransform?.offsetX || 0;
+      const offY = ctx.cropTransform?.offsetY || 0;
+      const vp = ctx.viewport;
+      const pdfPage = pdfLibDoc.getPage((ctx.pageNum || 1) - 1);
+      if (!pdfPage) throw new Error('Faqja PDF nuk u gjet.');
+
+      const appliedPatchesForIndex = [];
+
+      // PASS 1: Cover original positions of all modified/moved text blocks & moved graphic regions first
+      // (so moving block A onto block B's old spot never gets wiped out!)
+      for (const blk of changedBlocks) {
+        this.ensureBlockMetricsSampled(blk);
+        const bg = hexToRgb01(blk.bgHex || '#ffffff');
+        // Cover each original line individually for razor-tight precision without touching neighboring elements
+        for (const ln of blk.origLines) {
+          const [x1, yTop] = vp.convertToPdfPoint(ln.left + offX, ln.top + offY);
+          const [x2, yBot] = vp.convertToPdfPoint(ln.left + ln.width + offX, ln.top + ln.height + offY);
+          pdfPage.drawRectangle({
+            x: Math.min(x1, x2) - 0.8,
+            y: Math.min(yTop, yBot) - 0.6,
+            width: Math.abs(x2 - x1) + 1.6,
+            height: Math.abs(yTop - yBot) + 1.2,
+            color: PDFLib.rgb(bg.r, bg.g, bg.b),
+          });
+        }
+      }
+
+      for (const reg of this.movedRegions) {
+        const [x1, yTop] = vp.convertToPdfPoint(reg.origLeft + offX, reg.origTop + offY);
+        const [x2, yBot] = vp.convertToPdfPoint(
+          reg.origLeft + reg.width + offX,
+          reg.origTop + reg.height + offY
+        );
+        const bg = hexToRgb01(reg.bgHex || '#ffffff');
+        pdfPage.drawRectangle({
+          x: Math.min(x1, x2) - 0.5,
+          y: Math.min(yTop, yBot) - 0.5,
+          width: Math.abs(x2 - x1) + 1,
+          height: Math.abs(yTop - yBot) + 1,
+          color: PDFLib.rgb(bg.r, bg.g, bg.b),
+        });
+      }
+
+      // PASS 2: Draw moved image/graphic cutouts at their new coordinates
+      for (const reg of this.movedRegions) {
+        const [nx1, nyTop] = vp.convertToPdfPoint(
+          reg.origLeft + reg.offsetX + offX,
+          reg.origTop + reg.offsetY + offY
+        );
+        const [nx2, nyBot] = vp.convertToPdfPoint(
+          reg.origLeft + reg.offsetX + reg.width + offX,
+          reg.origTop + reg.offsetY + reg.height + offY
+        );
+        const pngImg = await pdfLibDoc.embedPng(reg.pngBytes);
+        pdfPage.drawImage(pngImg, {
+          x: Math.min(nx1, nx2),
+          y: Math.min(nyTop, nyBot),
+          width: Math.abs(nx2 - nx1),
+          height: Math.abs(nyTop - nyBot),
+        });
+      }
+
+      // PASS 3: Draw all modified/moved & newly added text blocks (multi-line & multi-run!)
+      const allBlocksToDraw = [...changedBlocks, ...validAdded];
+      for (const blk of allBlocksToDraw) {
+        const origTextFull = blk.isAdded ? '' : blk.origLines.map((l) => l.text).join('\n');
+        const newTextFull = blk.currentLinesRuns.map((lr) => lr.map((r) => r.text).join('')).join('\n');
+
+        appliedPatchesForIndex.push({
+          type: blk.isAdded ? 'add' : 'replace',
+          originalText: origTextFull,
+          text: newTextFull,
+        });
+
+        const baseOrigLine = blk.origLines[0];
+        const lastOrigLine = blk.origLines[blk.origLines.length - 1];
+
+        for (let lineIdx = 0; lineIdx < blk.currentLinesRuns.length; lineIdx++) {
+          const lineRuns = blk.currentLinesRuns[lineIdx] || [];
+          const linePlain = lineRuns.map((r) => r.text).join('');
+          if (!linePlain.trim().length) continue;
+
+          const matchedOrig = blk.origLines[lineIdx];
+          const cssLeft = (matchedOrig ? matchedOrig.left : lastOrigLine.left) + blk.offsetX;
+          const cssBaselineY =
+            (matchedOrig
+              ? matchedOrig.baselineY
+              : lastOrigLine.baselineY + (lineIdx - blk.origLines.length + 1) * blk.lineStepCss) +
+            blk.offsetY;
+
+          const [tx, ty] = vp.convertToPdfPoint(cssLeft + offX, cssBaselineY + offY);
+          let cursorX = tx;
+
+          for (const run of lineRuns) {
+            const runText = String(run.text || '');
+            if (!runText.length) continue;
+
+            const runSize = Math.max(5, Math.min(72, Number(run.fontSize) || blk.pdfFontSize || 14));
+            const runFontKey = run.fontKey || 'auto';
+            const runInkHex = run.colorHex || blk.originalInkHex || '#141414';
+
+            const runPatchCtx = {
+              fontKey: runFontKey,
+              pdfFontSize: runSize,
+              originalFontSize: matchedOrig ? matchedOrig.pdfFontSize : blk.originalFontSize,
+              originalText: matchedOrig ? matchedOrig.text : baseOrigLine?.text || '',
+              originalWidthPdf: matchedOrig ? matchedOrig.originalWidthPdf : 0,
+              visualAscentPdf: lineIdx === 0 ? blk.visualAscentPdf : 0,
+              horizScale: matchedOrig ? matchedOrig.horizScale : blk.horizScale,
+              hasMixedOrigSizes: matchedOrig ? (matchedOrig.itemRuns?.length || 0) > 1 : false,
+              pdfJsFontName: matchedOrig ? matchedOrig.pdfJsFontName : blk.pdfJsFontName,
+              fontProfile: matchedOrig ? matchedOrig.fontProfile : blk.fontProfile,
+              detectedFontKey: matchedOrig ? matchedOrig.fontKey : blk.detectedFontKey,
+            };
+
+            const { font, calibratedSize } = await this.resolveBestPdfFontForPatch(
+              pdfLibDoc,
+              pdfPage,
+              PDFLib,
+              runPatchCtx,
+              runText,
+              fontCache,
+              pageFontsCache
+            );
+
+            if (fontSupportsAllGlyphs(font, runText)) {
+              const c = hexToRgb01(runInkHex);
+              pdfPage.drawText(runText, {
+                x: cursorX,
+                y: ty,
+                size: calibratedSize,
+                font,
+                color: PDFLib.rgb(c.r, c.g, c.b),
+              });
+              cursorX += font.widthOfTextAtSize(runText, calibratedSize);
+            } else {
+              const st = this.getFontVisualStyle(runFontKey, runPatchCtx);
+              const fallback = await renderTextFallbackPng(
+                runText,
+                runSize,
+                st.cssFamily,
+                st.cssWeight,
+                st.cssStyle,
+                runInkHex
+              );
+              const pngImg = await pdfLibDoc.embedPng(fallback.pngBytes);
+              const padPt = 4 / 3;
+              pdfPage.drawImage(pngImg, {
+                x: cursorX - padPt,
+                y: ty - fallback.pdfDescent,
+                width: fallback.pdfWidth,
+                height: fallback.pdfHeight,
+              });
+              cursorX += Math.max(0, fallback.pdfWidth - padPt * 2);
+            }
+          }
+        }
+      }
+
+      const modifiedBytes = await pdfLibDoc.save();
+      this.close();
+
+      await this.callbacks.onApplyModifiedPdf(modifiedBytes.buffer, ctx.pageNum, appliedPatchesForIndex);
+      this.callbacks.notify(
+        `U ruajtën ${totalChanges} ndryshim${totalChanges === 1 ? '' : 'e'} direkt brenda skedarit PDF!`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Direct PDF save failed:', err);
+      this.callbacks.notify(`Ruajtja në PDF dështoi: ${err.message}`, 'error');
+    } finally {
+      this.el.saveBtn.disabled = false;
+      this.el.saveBtn.textContent = 'Ruaj në PDF';
+    }
+  }
+
+  async downloadCurrentPdf() {
+    const ctx = this.callbacks.getCurrentContext();
+    const buf = await this.callbacks.getCurrentPdfBuffer();
+    if (!buf) return;
+    const blob = new Blob([buf], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = (ctx?.book?.title || 'libroteka')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '-');
+    a.download = `${safeName}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    this.callbacks.notify('Skedari PDF u shkarkua!', 'success');
+  }
+}
