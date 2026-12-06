@@ -3645,10 +3645,10 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
 
 .pdf-block-handle {
   position: absolute;
-  top: -11px;
-  left: -18px;
-  width: 20px;
-  height: 20px;
+  top: -23px;
+  left: 0;
+  width: 22px;
+  height: 22px;
   border: 1px solid var(--accent);
   border-radius: 50%;
   background: var(--surface);
@@ -3696,14 +3696,22 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
 
 .pdf-block-editor {
   outline: none;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
   caret-color: var(--accent);
   cursor: text;
   min-height: 1em;
 }
 
 .pdf-block-line {
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.pdf-block-wrap.is-centered .pdf-block-editor,
+.pdf-block-wrap.is-centered .pdf-block-line {
+  text-align: center;
 }
 
 /* Keep untouched text 100% transparent so the razor-sharp original PDF canvas shines through! */
@@ -4037,7 +4045,7 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
   }
 
   .pdf-block-handle {
-    top: -15px;
+    top: -27px;
     left: 0;
     width: 26px;
     height: 26px;

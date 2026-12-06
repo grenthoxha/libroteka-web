@@ -36,7 +36,7 @@ import {
   exportBookNotesToPdf,
   appendNotesSummaryToBookPdf,
 } from './reader-extras.js?v=37';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=29';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=40';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
 const PDF_THEME_LABELS = { normal: '☀ Dritë', sepia: '◐ Sepia', dark: '🌙 Natë' };
@@ -2735,6 +2735,7 @@ export class BookReader {
       this.el.tabsBar.hidden = true;
       return;
     }
+    const allBooks = this.callbacks.getBooks();
     this.el.tabsBar.hidden = false;
 
     const frag = document.createDocumentFragment();

@@ -19,7 +19,7 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=38';
+import { BookReader } from './reader.js?v=40';
 import { buildBookSummaryPdfBytes, exportBookNotesToPdf } from './reader-extras.js?v=37';
 import { FlashcardsManager } from './flashcards.js';
 import { QuoteCardStudio } from './quote-card.js';

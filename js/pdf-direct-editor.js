@@ -1142,7 +1142,8 @@ function buildEditableLines(textContent, viewport, cropTransform, pdfPageObj = n
 
   const lines = [];
 
-  for (const item of items) {
+  for (let itemOrder = 0; itemOrder < items.length; itemOrder++) {
+    const item = items[itemOrder];
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
     const scaleY = Math.hypot(tx[2], tx[3]);
     const scaleX = Math.hypot(tx[0], tx[1]);
@@ -1191,9 +1192,11 @@ function buildEditableLines(textContent, viewport, cropTransform, pdfPageObj = n
       prev.originalWidthPdf = prev.width / viewport.scale;
       prev.top = Math.min(prev.top, top);
       prev.height = Math.max(prev.height, height);
+      prev.maxOrder = Math.max(prev.maxOrder || 0, itemOrder);
     } else {
       lines.push({
         id: `ln-${lines.length}`,
+        maxOrder: itemOrder,
         text: item.str,
         left,
         top,
@@ -1242,7 +1245,35 @@ function buildEditableLines(textContent, viewport, cropTransform, pdfPageObj = n
     }
   }
 
-  return lines;
+  // Deduplicate occluded lines from previously saved edits (PDF painter's algorithm: later items sit ON TOP!)
+  const visibleLines = [];
+  for (let i = 0; i < lines.length; i++) {
+    const a = lines[i];
+    let occluded = false;
+    for (let j = 0; j < lines.length; j++) {
+      if (i === j) continue;
+      const b = lines[j];
+      if ((b.maxOrder ?? j) <= (a.maxOrder ?? i)) continue;
+      const yTol = Math.max(a.fontH, b.fontH) * 0.58;
+      if (Math.abs(a.baselineY - b.baselineY) > yTol) continue;
+      const xOverlap = Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left);
+      const minW = Math.max(8, Math.min(a.width, b.width));
+      if (xOverlap / minW >= 0.42) {
+        occluded = true;
+        break;
+      }
+    }
+    if (!occluded) visibleLines.push(a);
+  }
+
+  // Sort cleanly top-to-bottom, left-to-right so re-edited lines stay in natural reading order
+  visibleLines.sort((a, b) => {
+    const tol = Math.min(a.fontH, b.fontH) * 0.45;
+    if (Math.abs(a.baselineY - b.baselineY) > tol) return a.baselineY - b.baselineY;
+    return a.left - b.left;
+  });
+
+  return visibleLines;
 }
 
 /**
@@ -1252,6 +1283,7 @@ function buildEditableLines(textContent, viewport, cropTransform, pdfPageObj = n
 function buildEditableBlocks(textContent, viewport, cropTransform, pdfPageObj = null) {
   const lines = buildEditableLines(textContent, viewport, cropTransform, pdfPageObj);
   if (!lines.length) return [];
+  const maxW = cropTransform?.displayWidth || viewport.width;
 
   const blocks = [];
 
@@ -1315,6 +1347,25 @@ function buildEditableBlocks(textContent, viewport, cropTransform, pdfPageObj = 
       if (d > 4) diffs.push(d);
     }
     blk.lineStepCss = diffs.length ? medianOf(diffs) : blk.lines[0].fontH * 1.32;
+    blk.pageWidthCss = maxW;
+
+    // Detect centered headings/titles (e.g. "HYRJE") so edits keep symmetric centering!
+    const centerX = blk.left + blk.width / 2;
+    blk.isCentered =
+      blk.lines.length === 1 &&
+      blk.width < maxW * 0.62 &&
+      Math.abs(centerX - maxW / 2) <= maxW * 0.065;
+
+    // Multi-line paragraphs flow naturally as one wrapping text block within the exact book column width!
+    blk.isFlowParagraph = blk.lines.length > 1;
+    const safeRightMargin = Math.max(10, Math.min(28, blk.left * 0.45));
+    if (blk.isCentered) {
+      blk.colWidthCss = Math.min(maxW - 24, Math.max(blk.width + 90, maxW * 0.72));
+    } else if (blk.isFlowParagraph) {
+      blk.colWidthCss = Math.min(maxW - blk.left - safeRightMargin, Math.max(blk.width + 6, 80));
+    } else {
+      blk.colWidthCss = Math.max(blk.width + 10, maxW - blk.left - safeRightMargin);
+    }
   }
 
   return blocks;
@@ -1800,7 +1851,7 @@ export class PdfDirectEditor {
     safeLines.forEach((lineRuns, lineIdx) => {
       const div = document.createElement('div');
       div.className = 'pdf-block-line';
-      const origLine = state.origLines?.[lineIdx];
+      const origLine = !state.isFlowParagraph ? state.origLines?.[lineIdx] : null;
       if (origLine && state.origLines.length > 1) {
         div.style.minHeight = `${Math.max(10, state.lineStepCss).toFixed(1)}px`;
         const indentPx = Math.max(0, origLine.left - state.origLeft);
@@ -1861,10 +1912,13 @@ export class PdfDirectEditor {
   applyBlockVisualState(state) {
     if (!state?.wrapEl) return;
     const activeChange = state.modified || state.moved || state.isAdded;
-    state.wrapEl.classList.toggle('is-modified', activeChange);
-    state.wrapEl.classList.toggle('is-moved', Boolean(state.moved));
-    state.wrapEl.style.left = `${(state.origLeft + state.offsetX).toFixed(1)}px`;
-    state.wrapEl.style.top = `${(state.origTop + state.offsetY).toFixed(1)}px`;
+    if (state.wrapEl) {
+      state.wrapEl.classList.toggle('is-modified', activeChange);
+      state.wrapEl.classList.toggle('is-moved', Boolean(state.moved));
+      const baseLeft = Number.isFinite(state.wrapOrigLeft) ? state.wrapOrigLeft : state.origLeft;
+      state.wrapEl.style.left = `${(baseLeft + state.offsetX).toFixed(1)}px`;
+      state.wrapEl.style.top = `${(state.origTop + state.offsetY).toFixed(1)}px`;
+    }
 
     if (state.ghostEl) {
       state.ghostEl.hidden = !activeChange || state.isAdded;
@@ -2266,7 +2320,7 @@ export class PdfDirectEditor {
     const frag = document.createDocumentFragment();
 
     for (const blk of blocks) {
-      const initialLinesRuns = blk.lines.map((ln) =>
+      const perLineRuns = blk.lines.map((ln) =>
         mergeAdjacentRuns(
           (ln.itemRuns && ln.itemRuns.length ? ln.itemRuns : [{ text: ln.text, pdfFontSize: ln.pdfFontSize }]).map(
             (ir) => ({
@@ -2279,9 +2333,45 @@ export class PdfDirectEditor {
         )
       );
 
+      // For multi-line paragraphs, join soft-wrapped lines into ONE natural flowing paragraph so editing
+      // line 1 automatically reflows lines 2..N inside the exact book column width!
+      let initialLinesRuns = perLineRuns;
+      if (blk.isFlowParagraph && perLineRuns.length > 1) {
+        const flatRuns = [];
+        for (let i = 0; i < perLineRuns.length; i++) {
+          const runs = perLineRuns[i];
+          if (i > 0 && flatRuns.length && runs.length) {
+            const prevTxt = flatRuns[flatRuns.length - 1].text || '';
+            const nextTxt = runs[0].text || '';
+            if (prevTxt.endsWith('-') && !prevTxt.endsWith(' -')) {
+              flatRuns[flatRuns.length - 1] = {
+                ...flatRuns[flatRuns.length - 1],
+                text: prevTxt.slice(0, -1),
+              };
+            } else if (!/\s$/.test(prevTxt) && !/^\s/.test(nextTxt)) {
+              flatRuns[flatRuns.length - 1] = {
+                ...flatRuns[flatRuns.length - 1],
+                text: prevTxt + ' ',
+              };
+            }
+          }
+          flatRuns.push(...runs.map((r) => ({ ...r })));
+        }
+        initialLinesRuns = [mergeAdjacentRuns(flatRuns)];
+      }
+
+      const wrapOrigLeft = blk.isCentered
+        ? Math.max(8, blk.left + blk.width / 2 - blk.colWidthCss / 2)
+        : blk.left;
+
       const state = {
         id: blk.id,
         isAdded: false,
+        isFlowParagraph: Boolean(blk.isFlowParagraph),
+        isCentered: Boolean(blk.isCentered),
+        colWidthCss: blk.colWidthCss || blk.width,
+        pageWidthCss: blk.pageWidthCss || maxW,
+        wrapOrigLeft,
         pageNum: ctx.pageNum,
         origLines: blk.lines,
         origLeft: blk.left,
@@ -2448,26 +2538,39 @@ export class PdfDirectEditor {
   }
 
   mountBlockDom(state, parentContainer, viewportScale) {
-    // 1. Background cover ghost (hidden until the block is modified or moved!)
+    // 1. Background cover ghost (hidden until the block is modified or moved; generous padding hides edge fringes!)
     if (!state.isAdded) {
       const ghost = document.createElement('div');
       ghost.className = 'pdf-block-ghost';
       ghost.hidden = true;
-      ghost.style.left = `${(state.origLeft - 1).toFixed(1)}px`;
-      ghost.style.top = `${(state.origTop - 1).toFixed(1)}px`;
-      ghost.style.width = `${(state.origWidth + 2).toFixed(1)}px`;
-      ghost.style.height = `${(state.origHeight + 2).toFixed(1)}px`;
+      ghost.style.left = `${(state.origLeft - 2.5).toFixed(1)}px`;
+      ghost.style.top = `${(state.origTop - 2.5).toFixed(1)}px`;
+      ghost.style.width = `${(state.origWidth + 5).toFixed(1)}px`;
+      ghost.style.height = `${(state.origHeight + 5).toFixed(1)}px`;
       state.ghostEl = ghost;
       parentContainer.appendChild(ghost);
     }
 
-    // 2. Draggable + live editable block wrapper
+    // 2. Draggable + live editable block wrapper (column-constrained for natural word-wrap!)
     const wrap = document.createElement('div');
-    wrap.className = `pdf-block-wrap${state.isAdded ? ' is-added is-modified' : ''}`;
+    wrap.className = `pdf-block-wrap${state.isAdded ? ' is-added is-modified' : ''}${state.isCentered ? ' is-centered' : ''}`;
     wrap.dataset.blockId = state.id;
-    wrap.style.left = `${state.origLeft.toFixed(1)}px`;
+    const baseLeft = Number.isFinite(state.wrapOrigLeft) ? state.wrapOrigLeft : state.origLeft;
+    wrap.style.left = `${baseLeft.toFixed(1)}px`;
     wrap.style.top = `${state.origTop.toFixed(1)}px`;
-    wrap.style.minWidth = `${Math.max(24, state.origWidth + 2).toFixed(1)}px`;
+    if (state.isFlowParagraph || state.isCentered) {
+      wrap.style.width = `${Math.max(40, state.colWidthCss || state.origWidth).toFixed(1)}px`;
+    } else if (!state.isAdded) {
+      wrap.style.minWidth = `${Math.max(24, state.origWidth + 2).toFixed(1)}px`;
+      if (state.colWidthCss) {
+        wrap.style.maxWidth = `${Math.max(state.origWidth + 8, state.colWidthCss).toFixed(1)}px`;
+      }
+    } else {
+      wrap.style.minWidth = '80px';
+      if (state.pageWidthCss) {
+        wrap.style.maxWidth = `${Math.max(80, state.pageWidthCss - baseLeft - 12).toFixed(1)}px`;
+      }
+    }
     wrap.style.minHeight = `${Math.max(14, state.origHeight).toFixed(1)}px`;
 
     // Drag handle (always works in Edit mode on hover/focus; entire block drags in Move mode)
@@ -2536,8 +2639,14 @@ export class PdfDirectEditor {
     editor.addEventListener('input', () => {
       this.syncBlockStateFromDom(state, true);
     });
+    editor.addEventListener('compositionend', () => {
+      this.syncBlockStateFromDom(state, true);
+    });
     editor.addEventListener('mouseup', () => this.captureEditorSelection());
-    editor.addEventListener('keyup', () => this.captureEditorSelection());
+    editor.addEventListener('keyup', () => {
+      this.syncBlockStateFromDom(state, true);
+      this.captureEditorSelection();
+    });
     editor.addEventListener('beforeinput', (e) => {
       // Allow Enter/new lines inside multi-line paragraphs, block accidental Enter inside single-line boxes when sizeInput just submitted
       if (
@@ -3097,10 +3206,10 @@ export class PdfDirectEditor {
           const [x1, yTop] = vp.convertToPdfPoint(ln.left + offX, ln.top + offY);
           const [x2, yBot] = vp.convertToPdfPoint(ln.left + ln.width + offX, ln.top + ln.height + offY);
           pdfPage.drawRectangle({
-            x: Math.min(x1, x2) - 0.8,
-            y: Math.min(yTop, yBot) - 0.6,
-            width: Math.abs(x2 - x1) + 1.6,
-            height: Math.abs(yTop - yBot) + 1.2,
+            x: Math.min(x1, x2) - 1.6,
+            y: Math.min(yTop, yBot) - 1.2,
+            width: Math.abs(x2 - x1) + 3.2,
+            height: Math.abs(yTop - yBot) + 2.4,
             color: PDFLib.rgb(bg.r, bg.g, bg.b),
           });
         }
@@ -3141,7 +3250,8 @@ export class PdfDirectEditor {
         });
       }
 
-      // PASS 3: Draw all modified/moved & newly added text blocks (multi-line & multi-run!)
+      // PASS 3: Draw all modified/moved & newly added text blocks with true word-wrapping & centering!
+      const pdfPageSize = pdfPage.getSize();
       const allBlocksToDraw = [...changedBlocks, ...validAdded];
       for (const blk of allBlocksToDraw) {
         const origTextFull = blk.isAdded ? '' : blk.origLines.map((l) => l.text).join('\n');
@@ -3154,25 +3264,32 @@ export class PdfDirectEditor {
         });
 
         const baseOrigLine = blk.origLines[0];
-        const lastOrigLine = blk.origLines[blk.origLines.length - 1];
+        const cssBaseLeft = (baseOrigLine ? baseOrigLine.left : blk.origLeft) + blk.offsetX;
+        const [baseTx] = vp.convertToPdfPoint(cssBaseLeft + offX, (baseOrigLine?.baselineY || blk.origTop) + offY);
+        const [origCenterPdfX] = vp.convertToPdfPoint(
+          blk.origLeft + blk.origWidth / 2 + blk.offsetX + offX,
+          (baseOrigLine?.baselineY || blk.origTop) + offY
+        );
 
-        for (let lineIdx = 0; lineIdx < blk.currentLinesRuns.length; lineIdx++) {
-          const lineRuns = blk.currentLinesRuns[lineIdx] || [];
-          const linePlain = lineRuns.map((r) => r.text).join('');
-          if (!linePlain.trim().length) continue;
+        const colWidthPdf = (blk.colWidthCss || blk.origWidth || 300) / vp.scale;
+        const maxWidthPdf = blk.isCentered
+          ? Math.max(40, Math.min(colWidthPdf, pdfPageSize.width - 24))
+          : Math.max(40, Math.min(colWidthPdf, pdfPageSize.width - baseTx - 12));
 
-          const matchedOrig = blk.origLines[lineIdx];
-          const cssLeft = (matchedOrig ? matchedOrig.left : lastOrigLine.left) + blk.offsetX;
-          const cssBaselineY =
-            (matchedOrig
-              ? matchedOrig.baselineY
-              : lastOrigLine.baselineY + (lineIdx - blk.origLines.length + 1) * blk.lineStepCss) +
-            blk.offsetY;
+        // Build wrapped visual lines preserving per-run font, size, and color!
+        const visualLines = [];
+        for (let paraIdx = 0; paraIdx < blk.currentLinesRuns.length; paraIdx++) {
+          const paraRuns = blk.currentLinesRuns[paraIdx] || [];
+          const paraPlain = paraRuns.map((r) => r.text).join('');
+          if (!paraPlain.trim().length) {
+            visualLines.push([]);
+            continue;
+          }
 
-          const [tx, ty] = vp.convertToPdfPoint(cssLeft + offX, cssBaselineY + offY);
-          let cursorX = tx;
-
-          for (const run of lineRuns) {
+          const matchedOrig = !blk.isFlowParagraph ? blk.origLines[paraIdx] : baseOrigLine;
+          // Resolve fonts for each run first so word-wrapping measures exact PDF glyph widths!
+          const resolvedRuns = [];
+          for (const run of paraRuns) {
             const runText = String(run.text || '');
             if (!runText.length) continue;
 
@@ -3186,7 +3303,7 @@ export class PdfDirectEditor {
               originalFontSize: matchedOrig ? matchedOrig.pdfFontSize : blk.originalFontSize,
               originalText: matchedOrig ? matchedOrig.text : baseOrigLine?.text || '',
               originalWidthPdf: matchedOrig ? matchedOrig.originalWidthPdf : 0,
-              visualAscentPdf: lineIdx === 0 ? blk.visualAscentPdf : 0,
+              visualAscentPdf: paraIdx === 0 ? blk.visualAscentPdf : 0,
               horizScale: matchedOrig ? matchedOrig.horizScale : blk.horizScale,
               hasMixedOrigSizes: matchedOrig ? (matchedOrig.itemRuns?.length || 0) > 1 : false,
               pdfJsFontName: matchedOrig ? matchedOrig.pdfJsFontName : blk.pdfJsFontName,
@@ -3203,26 +3320,122 @@ export class PdfDirectEditor {
               fontCache,
               pageFontsCache
             );
+            const canDrawDirect = fontSupportsAllGlyphs(font, runText);
+            resolvedRuns.push({
+              text: runText,
+              runSize,
+              runFontKey,
+              runInkHex,
+              runPatchCtx,
+              font,
+              calibratedSize,
+              canDrawDirect,
+            });
+          }
 
-            if (fontSupportsAllGlyphs(font, runText)) {
-              const c = hexToRgb01(runInkHex);
-              pdfPage.drawText(runText, {
+          // Word-wrap resolvedRuns into lines <= maxWidthPdf
+          const measureToken = (tok, rr) => {
+            if (!tok) return 0;
+            if (rr.canDrawDirect) {
+              try {
+                return rr.font.widthOfTextAtSize(tok, rr.calibratedSize);
+              } catch {
+                // fallback estimate
+              }
+            }
+            return tok.length * rr.calibratedSize * 0.55;
+          };
+
+          let curLine = [];
+          let curLineW = 0;
+
+          const pushToken = (tok, rr) => {
+            const w = measureToken(tok, rr);
+            const last = curLine[curLine.length - 1];
+            if (
+              last &&
+              last.font === rr.font &&
+              last.calibratedSize === rr.calibratedSize &&
+              last.runInkHex === rr.runInkHex &&
+              last.canDrawDirect === rr.canDrawDirect
+            ) {
+              last.text += tok;
+              last.width += w;
+            } else {
+              curLine.push({ ...rr, text: tok, width: w });
+            }
+            curLineW += w;
+          };
+
+          for (const rr of resolvedRuns) {
+            const tokens = rr.text.match(/\s+|\S+/g) || [];
+            for (const tok of tokens) {
+              const isSpace = /^\s+$/.test(tok);
+              if (isSpace && curLine.length === 0) continue; // trim leading space on wrapped line
+              const w = measureToken(tok, rr);
+              if (!isSpace && curLine.length > 0 && curLineW + w > maxWidthPdf + 1.5) {
+                // Trim trailing whitespace before line break
+                const tail = curLine[curLine.length - 1];
+                if (tail && /\s+$/.test(tail.text)) {
+                  tail.text = tail.text.replace(/\s+$/, '');
+                  tail.width = measureToken(tail.text, tail);
+                  if (!tail.text) curLine.pop();
+                }
+                visualLines.push(curLine);
+                curLine = [];
+                curLineW = 0;
+              }
+              pushToken(tok, rr);
+            }
+          }
+          if (curLine.length) {
+            const tail = curLine[curLine.length - 1];
+            if (tail && /\s+$/.test(tail.text)) {
+              tail.text = tail.text.replace(/\s+$/, '');
+              tail.width = measureToken(tail.text, tail);
+              if (!tail.text) curLine.pop();
+            }
+            if (curLine.length) visualLines.push(curLine);
+          }
+        }
+
+        // Draw every cleanly wrapped visual line onto the PDF!
+        for (let vIdx = 0; vIdx < visualLines.length; vIdx++) {
+          const lineSegs = visualLines[vIdx];
+          if (!lineSegs || !lineSegs.length) continue;
+
+          const matchedOrig = !blk.isFlowParagraph ? blk.origLines[vIdx] : blk.origLines[vIdx];
+          const cssLineLeft = (matchedOrig ? matchedOrig.left : baseOrigLine.left) + blk.offsetX;
+          const cssBaselineY =
+            (matchedOrig
+              ? matchedOrig.baselineY
+              : baseOrigLine.baselineY + vIdx * blk.lineStepCss) + blk.offsetY;
+
+          const [tx, ty] = vp.convertToPdfPoint(cssLineLeft + offX, cssBaselineY + offY);
+          const lineTotalW = lineSegs.reduce((sum, seg) => sum + (seg.width || 0), 0);
+          let cursorX = blk.isCentered ? Math.max(12, origCenterPdfX - lineTotalW / 2) : tx;
+
+          for (const seg of lineSegs) {
+            if (!seg.text) continue;
+            if (seg.canDrawDirect && fontSupportsAllGlyphs(seg.font, seg.text)) {
+              const c = hexToRgb01(seg.runInkHex);
+              pdfPage.drawText(seg.text, {
                 x: cursorX,
                 y: ty,
-                size: calibratedSize,
-                font,
+                size: seg.calibratedSize,
+                font: seg.font,
                 color: PDFLib.rgb(c.r, c.g, c.b),
               });
-              cursorX += font.widthOfTextAtSize(runText, calibratedSize);
+              cursorX += seg.font.widthOfTextAtSize(seg.text, seg.calibratedSize);
             } else {
-              const st = this.getFontVisualStyle(runFontKey, runPatchCtx);
+              const st = this.getFontVisualStyle(seg.runFontKey, seg.runPatchCtx);
               const fallback = await renderTextFallbackPng(
-                runText,
-                runSize,
+                seg.text,
+                seg.runSize,
                 st.cssFamily,
                 st.cssWeight,
                 st.cssStyle,
-                runInkHex
+                seg.runInkHex
               );
               const pngImg = await pdfLibDoc.embedPng(fallback.pngBytes);
               const padPt = 4 / 3;
