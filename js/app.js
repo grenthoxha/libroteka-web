@@ -20,12 +20,12 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=47';
+import { BookReader } from './reader.js?v=50';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
   coalesceContinuousHighlights,
-} from './reader-extras.js?v=47';
+} from './reader-extras.js?v=49';
 import { FlashcardsManager } from './flashcards.js';
 import { QuoteCardStudio } from './quote-card.js';
 import { SplitComparisonReader } from './split-reader.js';
@@ -225,45 +225,14 @@ const el = {
 // ============================================================================
 
 function notify(message, type = 'info', options = {}) {
-  // Routine saves stay quiet; actions and errors always have visible feedback.
-  const routine = /^(Shënimi u (ruajt|përditësua)|U kthye siç ishte|Theksimi u hoq)/.test(message);
-  if (routine && type !== 'error' && !options.action) return;
-  for (const existing of el.toastContainer.children) {
-    if (!options.action && existing.dataset.message === message && !existing.querySelector('.toast-action')) existing.remove();
+  // Bottom black toast notifications are disabled across the entire app.
+  if (type === 'error' && message) {
+    console.error('[Libroteka]', message);
   }
-  const toast = document.createElement('div');
-  toast.className = `toast ${type}`;
-  toast.dataset.message = message;
-  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
-  const text = document.createElement('span');
-  text.className = 'toast-message';
-  text.textContent = message;
-  toast.appendChild(text);
-  if (options.action) {
-    const action = document.createElement('button');
-    action.type = 'button';
-    action.className = 'toast-action';
-    action.textContent = options.actionLabel || 'Zhbëj';
-    action.addEventListener('click', async () => {
-      action.disabled = true;
-      try { await options.action(); toast.remove(); }
-      catch (err) { action.disabled = false; notify(err.message, 'error'); }
-    });
-    toast.appendChild(action);
+  if (el.toastContainer) {
+    el.toastContainer.innerHTML = '';
+    el.toastContainer.hidden = true;
   }
-  const close = document.createElement('button');
-  close.type = 'button';
-  close.className = 'toast-close';
-  close.setAttribute('aria-label', 'Mbyll njoftimin');
-  close.textContent = '×';
-  close.addEventListener('click', () => toast.remove());
-  toast.appendChild(close);
-  el.toastContainer.appendChild(toast);
-  const duration = options.action || type === 'error' ? 0 : 5000;
-  if (duration) setTimeout(() => toast.remove(), duration);
-  // Keep actionable notifications until the user dismisses or uses them.
-  const routineToasts = [...el.toastContainer.children].filter((node) => !node.querySelector('.toast-action') && !node.classList.contains('error'));
-  routineToasts.slice(0, -2).forEach((node) => node.remove());
 }
 
 function formatFileSize(bytes) {

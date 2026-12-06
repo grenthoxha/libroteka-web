@@ -37,7 +37,7 @@ import {
   appendNotesSummaryToBookPdf,
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
-} from './reader-extras.js?v=47';
+} from './reader-extras.js?v=49';
 import { PdfDirectEditor } from './pdf-direct-editor.js?v=47';
 import { mergeMarkerFragments } from './pdf-text-utils.js';
 
@@ -2446,9 +2446,9 @@ export class BookReader {
     }
   }
 
-  findOverlappingHighlight(page, quote, rectsFrac = null) {
+  findOverlappingHighlights(page, quote, rectsFrac = null) {
     const existing = (this.book?.highlights || []).filter((h) => h.page === page);
-    if (!existing.length) return null;
+    if (!existing.length) return [];
 
     const normText = (s) =>
       normalizeWithMap(String(s || ''), true)
@@ -2476,6 +2476,34 @@ export class BookReader {
 
     const hasNewRects = Array.isArray(rectsFrac) && rectsFrac.length > 0;
 
+    // Also map rendered highlight pixel boxes on the current page so legacy highlights
+    // without stored rectsFrac still match accurately by exact visual position!
+    const renderedOverlapById = new Map();
+    if (hasNewRects && page === this.currentPage && this.lastViewport && this.renderedHighlightHits?.length) {
+      const vp = this.lastViewport;
+      const offX = this.lastCropTransform?.offsetX || 0;
+      const offY = this.lastCropTransform?.offsetY || 0;
+      const selPx = rectsFrac.map((rf) => ({
+        x: rf.x * vp.width - offX,
+        y: rf.y * vp.height - offY,
+        w: rf.w * vp.width,
+        h: rf.h * vp.height,
+      }));
+      for (const entry of this.renderedHighlightHits) {
+        const entryRects = (entry.rects || []).map((r) => ({
+          x: r.left,
+          y: r.top,
+          w: r.width,
+          h: r.height,
+        }));
+        const ratio = calcRectOverlapRatio(selPx, entryRects);
+        if (ratio > (renderedOverlapById.get(entry.id) || 0)) {
+          renderedOverlapById.set(entry.id, ratio);
+        }
+      }
+    }
+
+    const matches = [];
     for (const h of existing) {
       const hasOldRects = Array.isArray(h.rectsFrac) && h.rectsFrac.length > 0;
 
@@ -2483,26 +2511,35 @@ export class BookReader {
       // That way highlighting "për" on line 1 blocks re-highlighting line 1, while allowing "për" on line 8!
       if (hasNewRects && hasOldRects) {
         const geoRatio = calcRectOverlapRatio(rectsFrac, h.rectsFrac);
-        if (geoRatio >= 0.35) {
-          return { highlight: h, strongMatch: geoRatio >= 0.7 };
+        if (geoRatio >= 0.28) {
+          matches.push({ highlight: h, strongMatch: geoRatio >= 0.7, score: geoRatio });
         }
+        continue;
+      }
+
+      const renderedRatio = renderedOverlapById.get(h.id) || 0;
+      if (renderedRatio >= 0.28) {
+        matches.push({ highlight: h, strongMatch: renderedRatio >= 0.7, score: renderedRatio });
         continue;
       }
 
       const qOld = normText(h.quote);
       let textOverlap = false;
       let strongMatch = false;
+      let score = 0;
 
       if (qNew && qOld) {
         if (qNew === qOld) {
           textOverlap = true;
           strongMatch = true;
+          score = 1;
         } else {
           const shorter = qNew.length <= qOld.length ? qNew : qOld;
           const longer = qNew.length <= qOld.length ? qOld : qNew;
           if (shorter.length >= 3 && longer.includes(shorter)) {
             textOverlap = true;
-            strongMatch = shorter.length / longer.length >= 0.7;
+            score = shorter.length / longer.length;
+            strongMatch = score >= 0.7;
           } else if (wordsNew.length >= 2) {
             const oldSet = new Set(qOld.split(' ').filter((w) => w.length >= 2));
             if (oldSet.size >= 2) {
@@ -2510,6 +2547,7 @@ export class BookReader {
               const ratio = shared / Math.min(wordsNew.length, oldSet.size);
               if (ratio >= 0.65) {
                 textOverlap = true;
+                score = ratio;
                 strongMatch = ratio >= 0.85;
               }
             }
@@ -2518,10 +2556,16 @@ export class BookReader {
       }
 
       if (textOverlap) {
-        return { highlight: h, strongMatch };
+        matches.push({ highlight: h, strongMatch, score });
       }
     }
-    return null;
+
+    matches.sort((a, b) => b.score - a.score || (b.highlight.quote?.length || 0) - (a.highlight.quote?.length || 0));
+    return matches;
+  }
+
+  findOverlappingHighlight(page, quote, rectsFrac = null) {
+    return this.findOverlappingHighlights(page, quote, rectsFrac)[0] || null;
   }
 
   setMarkerEraserMode(enabled) {
@@ -2657,45 +2701,104 @@ export class BookReader {
         .normalized.replace(/\s+/g, ' ')
         .trim();
 
-    // Prevent stacking exact duplicate highlights of the SAME color (while allowing extending/merging!)
+    // Handle overlapping existing highlights:
+    //  - DIFFERENT color selected on top -> cleanly switch the highlight(s) to the new color!
+    //  - SAME color already covering selection -> update note or skip duplicate; allow extending below!
     if (cleanQuote || (Array.isArray(rectsFrac) && rectsFrac.length)) {
-      const hit = this.findOverlappingHighlight(this.currentPage, cleanQuote, rectsFrac);
-      if (hit?.highlight && !(cleanNote && hit.highlight.note?.trim() && cleanNote !== hit.highlight.note.trim())) {
-        const existing = hit.highlight;
-        const existColor = String(existing.color || 'yellow').trim().toLowerCase();
+      const hits = this.findOverlappingHighlights(this.currentPage, cleanQuote, rectsFrac);
+      const compatibleHits = hits.filter(
+        (m) => !(cleanNote && m.highlight.note?.trim() && cleanNote !== m.highlight.note.trim())
+      );
 
-        if (existColor === normColor) {
-          const qNewN = normSimple(cleanQuote);
-          const qOldN = normSimple(existing.quote);
-          const isAlreadyContained = Boolean(qNewN && qOldN && (qNewN === qOldN || qOldN.includes(qNewN)));
+      const diffColorHits = compatibleHits.filter(
+        (m) => String(m.highlight.color || 'yellow').trim().toLowerCase() !== normColor
+      );
 
-          if (isAlreadyContained) {
-            if (cleanNote && cleanNote !== (existing.note || '').trim()) {
-              this.pushHighlightUndoSnapshot();
-              const next = (this.book.highlights || []).map((h) =>
-                h.id === existing.id ? { ...h, note: cleanNote } : h
-              );
-              await this.callbacks.onHighlightsChange(this.book.id, next);
-              this.renderNotesDrawer();
-              return { ...existing, note: cleanNote };
+      if (diffColorHits.length) {
+        this.pushHighlightUndoSnapshot();
+        const recolorIds = new Set(compatibleHits.map((m) => m.highlight.id));
+        const curPageEntry = (this.pagesText || []).find((p) => Number(p.page) === this.currentPage);
+        const pageSlice = curPageEntry ? [curPageEntry] : [];
+
+        // Recolor all overlapping highlights to the new color, and merge cleanly if the new stroke
+        // extended or covered multiple fragments of the same sentence!
+        const recoloredList = (this.book.highlights || []).map((h) =>
+          recolorIds.has(h.id) ? { ...h, color, note: cleanNote || h.note } : h
+        );
+        const touchedOnPage = recoloredList.filter((h) => recolorIds.has(h.id));
+        const primaryExisting =
+          touchedOnPage.find((h) => h.id === diffColorHits[0].highlight.id) || touchedOnPage[0];
+        const extCandidate = cleanQuote
+          ? {
+              id: `hl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+              page: this.currentPage,
+              quote: cleanQuote,
+              note: cleanNote,
+              color,
+              rectsFrac: Array.isArray(rectsFrac) && rectsFrac.length ? rectsFrac : undefined,
+              createdAt: primaryExisting?.createdAt || Date.now(),
             }
-            return null;
-          }
-          // Otherwise the user extended an existing highlight -> let continuous-sentence coalescing merge them below!
-        } else if (hit.strongMatch) {
-          // Same / strongly overlapping text with a DIFFERENT color -> cleanly switch color instead of stacking!
-          this.pushHighlightUndoSnapshot();
-          const next = (this.book.highlights || []).map((h) =>
-            h.id === existing.id
-              ? { ...h, color, note: cleanNote || h.note }
-              : h
-          );
-          await this.callbacks.onHighlightsChange(this.book.id, next);
-          this.renderNotesDrawer();
-          if (this.mode === 'text') this.renderTextMode();
-          else this.drawPdfHighlights();
-          return { ...existing, color, note: cleanNote || existing.note };
+          : null;
+
+        const coalesced = cleanQuote
+          ? coalesceContinuousHighlights(
+              extCandidate ? [...touchedOnPage, extCandidate] : touchedOnPage,
+              pageSlice,
+              { requireSameColor: true }
+            )
+          : touchedOnPage;
+
+        let next = recoloredList;
+        let returnedItem = primaryExisting;
+
+        if (coalesced.length && coalesced.length < touchedOnPage.length + (extCandidate ? 1 : 0)) {
+          const rebuilt = coalesced.map((entry) => {
+            const keepId =
+              (entry.mergedIds || []).find((id) => id !== extCandidate?.id) ||
+              entry.id ||
+              primaryExisting.id;
+            return {
+              id: keepId,
+              page: this.currentPage,
+              quote: entry.quote,
+              note: entry.note || '',
+              color,
+              rectsFrac: entry.rectsFrac,
+              createdAt: entry.createdAt || Date.now(),
+            };
+          });
+          const untouched = recoloredList.filter((h) => !recolorIds.has(h.id));
+          next = [...rebuilt, ...untouched];
+          returnedItem = rebuilt[0] || primaryExisting;
         }
+
+        await this.callbacks.onHighlightsChange(this.book.id, next);
+        this.renderNotesDrawer();
+        if (this.mode === 'text') this.renderTextMode();
+        else this.drawPdfHighlights();
+        return returnedItem;
+      }
+
+      const hit = compatibleHits[0];
+      if (hit?.highlight) {
+        const existing = hit.highlight;
+        const qNewN = normSimple(cleanQuote);
+        const qOldN = normSimple(existing.quote);
+        const isAlreadyContained = Boolean(qNewN && qOldN && (qNewN === qOldN || qOldN.includes(qNewN)));
+
+        if (isAlreadyContained) {
+          if (cleanNote && cleanNote !== (existing.note || '').trim()) {
+            this.pushHighlightUndoSnapshot();
+            const next = (this.book.highlights || []).map((h) =>
+              h.id === existing.id ? { ...h, note: cleanNote } : h
+            );
+            await this.callbacks.onHighlightsChange(this.book.id, next);
+            this.renderNotesDrawer();
+            return { ...existing, note: cleanNote };
+          }
+          return null;
+        }
+        // Otherwise the user extended an existing highlight -> let continuous-sentence coalescing merge them below!
       }
     }
 
@@ -2763,8 +2866,11 @@ export class BookReader {
 
   async updateHighlightColor(id, color) {
     if (!this.book) return;
+    const coalesced = coalesceContinuousHighlights(this.book.highlights || [], this.pagesText);
+    const group = coalesced.find((h) => h.id === id || (h.mergedIds || []).includes(id));
+    const targetIds = new Set(group?.mergedIds?.length ? group.mergedIds : [id]);
     this.pushHighlightUndoSnapshot();
-    const next = (this.book.highlights || []).map((h) => (h.id === id ? { ...h, color } : h));
+    const next = (this.book.highlights || []).map((h) => (targetIds.has(h.id) ? { ...h, color } : h));
     await this.callbacks.onHighlightsChange(this.book.id, next);
     this.renderNotesDrawer();
     if (this.mode === 'text') this.renderTextMode();

@@ -499,10 +499,61 @@ function buildCompactTextIndex(rawText) {
   return { compact, map };
 }
 
+function normalizeMatchFold(text) {
+  return cleanQuoteText(text)
+    .replace(/[’‘‛`´]/g, "'")
+    .replace(/[“”„«»]/g, '"')
+    .replace(/[–—−]/g, '-')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function isAlphaNumChar(ch) {
+  if (!ch) return false;
+  const f = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return /[a-z0-9]/.test(f);
+}
+
+function calcRectsOverlapRatio(rectsA, rectsB) {
+  if (!Array.isArray(rectsA) || !rectsA.length || !Array.isArray(rectsB) || !rectsB.length) return 0;
+  const areaOf = (arr) => arr.reduce((s, r) => s + Math.max(0, r.w) * Math.max(0, r.h), 0);
+  const minArea = Math.min(areaOf(rectsA), areaOf(rectsB));
+  if (minArea <= 0) return 0;
+  let inter = 0;
+  for (const a of rectsA) {
+    for (const b of rectsB) {
+      const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+      const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+      inter += ix * iy;
+    }
+  }
+  return inter / minArea;
+}
+
+function isWordBoundarySubstring(shorterQuote, longerQuote) {
+  const s = normalizeMatchFold(shorterQuote).replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
+  const l = normalizeMatchFold(longerQuote);
+  if (!s || !l || s.length > l.length) return false;
+  let from = 0;
+  while (from <= l.length - s.length) {
+    const idx = l.indexOf(s, from);
+    if (idx === -1) return false;
+    const beforeOk = idx === 0 || !/[a-z0-9]/.test(l[idx - 1]);
+    const afterOk = idx + s.length === l.length || !/[a-z0-9]/.test(l[idx + s.length]);
+    if (beforeOk && afterOk) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
 function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
   if (!rawPageText || !pageIdx?.compact) return null;
   const { compact: qCompact } = buildCompactTextIndex(quote);
-  if (qCompact.length < 2) return null;
+  if (qCompact.length < 1) return null;
+
+  const foldedQuote = normalizeMatchFold(quote);
+  const quoteWords = foldedQuote.split(/[^a-z0-9']+/).filter(Boolean);
 
   const hits = [];
   let from = 0;
@@ -511,7 +562,11 @@ function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
     if (pos === -1) break;
     let rawStart = pageIdx.map[pos];
     let rawEnd = pageIdx.map[pos + qCompact.length - 1] + 1;
-    // Include immediately attached trailing punctuation (.,!?;:»”') if present in original quote
+    // Ensure match respects word boundaries so 1-letter or short words never match inside other words
+    const leftBoundOk = rawStart === 0 || !isAlphaNumChar(rawPageText[rawStart - 1]);
+    const rightBoundOk = rawEnd >= rawPageText.length || !isAlphaNumChar(rawPageText[rawEnd]);
+
+    // Include immediately attached leading/trailing punctuation if present in original quote
     const trimmedQ = String(quote || '').trim();
     const leading = trimmedQ.match(/^([«“"'(\[]+)/)?.[1];
     if (leading) {
@@ -533,14 +588,24 @@ function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
         rawEnd += adv;
       }
     }
-    // Compact matching alone can mistake "a bc" for "ab c" and change the meaning.
-    const fold = (text) => cleanQuoteText(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-    if (fold(rawPageText.slice(rawStart, rawEnd)) === fold(quote)) hits.push({ rawStart, rawEnd });
+
+    const foldedSlice = normalizeMatchFold(rawPageText.slice(rawStart, rawEnd));
+    if (foldedSlice === foldedQuote && (leftBoundOk || leading) && (rightBoundOk || trailMatch)) {
+      hits.push({ rawStart, rawEnd, fuzzySpacing: false });
+    } else if (leftBoundOk && rightBoundOk && quoteWords.length >= 4) {
+      // Tolerate isolated PDF kerning glue inside multi-word passages (e.g. "e saje" vs "e saj e")
+      // while still rejecting short mis-spaced matches like "a bc" vs "ab c".
+      const sliceWordSet = new Set(foldedSlice.split(/[^a-z0-9']+/).filter(Boolean));
+      const matchedWords = quoteWords.filter((w) => sliceWordSet.has(w)).length;
+      if (matchedWords / quoteWords.length >= 0.72) {
+        hits.push({ rawStart, rawEnd, fuzzySpacing: true });
+      }
+    }
     from = pos + 1;
     if (hits.length >= 24) break;
   }
   if (!hits.length) return null;
-  if (hits.length === 1) return hits[0];
+  if (hits.length === 1) return { ...hits[0], allHits: hits };
 
   // Disambiguate repeated words/phrases using vertical page progress from rectsFrac
   if (Array.isArray(rectsFrac) && rectsFrac.length && rawPageText.length > 0) {
@@ -555,9 +620,9 @@ function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
         best = h;
       }
     }
-    return { ...best, ambiguous: true };
+    return { ...best, ambiguous: true, allHits: hits };
   }
-  return { ...hits[0], ambiguous: true };
+  return { ...hits[0], ambiguous: true, allHits: hits };
 }
 
 function getRectsGeometry(rectsFrac) {
@@ -730,15 +795,18 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
         quote: cleanQ,
         note: String(h.note || '').trim(),
         _span: span,
+        _rawMatch: match,
         _geom: geom,
         mergedIds: Array.isArray(h.mergedIds) && h.mergedIds.length ? [...h.mergedIds] : h.id ? [h.id] : [],
       };
     });
 
-    // Sort in true reading order on the page (book text offset -> visual rects -> timestamp)
+    // Sort in true reading order on the page (book text offset -> visual rects -> timestamp).
+    // When two highlights start at the exact same offset, place the LONGER parent sentence first!
     items.sort((a, b) => {
-      if (a._span && b._span && a._span.rawStart !== b._span.rawStart) {
-        return a._span.rawStart - b._span.rawStart;
+      if (a._span && b._span) {
+        if (a._span.rawStart !== b._span.rawStart) return a._span.rawStart - b._span.rawStart;
+        if (a._span.rawEnd !== b._span.rawEnd) return b._span.rawEnd - a._span.rawEnd;
       }
       if (a._geom && b._geom) {
         const lineTol = Math.min(a._geom.avgH, b._geom.avgH) * 0.45;
@@ -754,48 +822,63 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
 
     const pageMerged = [];
 
-    for (const cur of items) {
-      const prev = pageMerged[pageMerged.length - 1];
-      if (!prev || !prev.quote || !cur.quote) {
-        pageMerged.push(cur);
-        continue;
-      }
+    const canMergePair = (target, cur) => {
+      if (!target || !target.quote || !cur || !cur.quote) return null;
 
       const sameColor =
-        String(prev.color || 'yellow').trim().toLowerCase() ===
+        String(target.color || 'yellow').trim().toLowerCase() ===
         String(cur.color || 'yellow').trim().toLowerCase();
 
-      if (requireSameColor && !sameColor) {
-        pageMerged.push(cur);
-        continue;
-      }
-
       // Extending a quote keeps its existing comment. Distinct comments stay independent.
-      if (prev.note && cur.note && prev.note.toLowerCase() !== cur.note.toLowerCase()) {
-        pageMerged.push(cur);
-        continue;
+      if (target.note && cur.note && target.note.toLowerCase() !== cur.note.toLowerCase()) {
+        return null;
       }
 
-      // Check exact duplicate quote+note
-      if (prev.quote.toLowerCase() === cur.quote.toLowerCase()) {
-        if (prev._span && cur._span && prev._span.rawStart === cur._span.rawStart) {
-          prev.note = combineNotesText(prev.note, cur.note);
-          prev.rectsFrac = mergeRectsFracLists(prev.rectsFrac, cur.rectsFrac);
-          prev._geom = getRectsGeometry(prev.rectsFrac);
-          prev.mergedIds = Array.from(new Set([...prev.mergedIds, ...cur.mergedIds]));
-          continue;
+      const geoOverlap = calcRectsOverlapRatio(target.rectsFrac, cur.rectsFrac);
+
+      // Resolve best span pair (including neighbor-aware disambiguation for repeated words like "pjesët")
+      let tSpan = target._span;
+      let cSpan = cur._span;
+      if (!requirePageText && tSpan && !cSpan && cur._rawMatch?.allHits?.length) {
+        const hit = cur._rawMatch.allHits.find(
+          (h) => h.rawStart <= tSpan.rawEnd + 4 && h.rawEnd >= tSpan.rawStart - 4
+        );
+        if (hit && (!target.rectsFrac || !cur.rectsFrac || geoOverlap >= 0.2)) cSpan = hit;
+      } else if (!requirePageText && cSpan && !tSpan && target._rawMatch?.allHits?.length) {
+        const hit = target._rawMatch.allHits.find(
+          (h) => h.rawStart <= cSpan.rawEnd + 4 && h.rawEnd >= cSpan.rawStart - 4
+        );
+        if (hit && (!target.rectsFrac || !cur.rectsFrac || geoOverlap >= 0.2)) tSpan = hit;
+      } else if (!requirePageText && tSpan && cSpan && cur._rawMatch?.allHits?.length > 1) {
+        const overlappingHit = cur._rawMatch.allHits.find(
+          (h) => h.rawStart <= tSpan.rawEnd + 4 && h.rawEnd >= tSpan.rawStart - 4
+        );
+        if (overlappingHit && (!target.rectsFrac || !cur.rectsFrac || geoOverlap >= 0.2)) {
+          cSpan = overlappingHit;
         }
       }
 
-      let shouldMerge = false;
-      let mergeGap = '';
-      let useExactPageSlice = false;
+      // Check exact duplicate quote+note
+      if (normalizeMatchFold(target.quote) === normalizeMatchFold(cur.quote)) {
+        if (
+          (tSpan && cSpan && tSpan.rawStart === cSpan.rawStart) ||
+          (!requirePageText && geoOverlap >= 0.5)
+        ) {
+          if (!requireSameColor || sameColor) {
+            return { mode: 'absorb', first: target, second: cur, tSpan, cSpan };
+          }
+        }
+      }
+
+      if (requireSameColor && !sameColor) {
+        return null;
+      }
 
       // Guard against merging headings or wildly different font sizes
       let fontMismatch = false;
       let bigVerticalBreak = false;
-      if (prev._geom && cur._geom) {
-        const a = prev._geom.last;
+      if (target._geom && cur._geom) {
+        const a = target._geom.last;
         const b = cur._geom.first;
         const maxH = Math.max(a.h, b.h, 0.008);
         fontMismatch = Math.abs(a.h - b.h) / maxH > 0.34;
@@ -803,73 +886,159 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
         bigVerticalBreak = dy > maxH * 1.45;
       }
 
-      const unfinishedSentence = !quoteEndsSentence(prev.quote);
-
-      // Check A: Exact book text continuity (authoritative when both match pageText)
-      if (prev._span && cur._span && !fontMismatch) {
-        const overlapping = cur._span.rawStart <= prev._span.rawEnd;
+      // Check A: Exact book text continuity / overlap / containment
+      if (tSpan && cSpan && !fontMismatch) {
+        const overlapping = cSpan.rawStart <= tSpan.rawEnd && cSpan.rawEnd >= tSpan.rawStart;
         if (overlapping) {
-          shouldMerge = true;
-          useExactPageSlice = true;
-        } else {
-          const gapRaw = rawPageText.slice(prev._span.rawEnd, cur._span.rawStart);
-          const hasParagraphBreak = /\n\s*\n/.test(gapRaw);
-          const gapCompact = gapRaw.replace(/\s+/g, ' ').trim();
-          const gapHasWords = /[a-zA-Z0-9ëçËÇ]/.test(gapCompact);
+          const tContainsC = tSpan.rawStart <= cSpan.rawStart && tSpan.rawEnd >= cSpan.rawEnd;
+          const cContainsT = cSpan.rawStart <= tSpan.rawStart && cSpan.rawEnd >= tSpan.rawEnd;
+          const fuzzy = Boolean(tSpan.fuzzySpacing || cSpan.fuzzySpacing);
+          if (tContainsC) return { mode: 'keep-target', tSpan, cSpan };
+          if (cContainsT) return { mode: 'keep-cur', tSpan, cSpan };
+          const orderedFirst = tSpan.rawStart <= cSpan.rawStart ? target : cur;
+          const orderedSecond = orderedFirst === target ? cur : target;
+          return {
+            mode: fuzzy ? 'join' : 'slice',
+            first: orderedFirst,
+            second: orderedSecond,
+            gap: '',
+            tSpan,
+            cSpan,
+          };
+        }
 
-          if (!hasParagraphBreak && !gapHasWords && gapCompact.length <= 4) {
-            // Directly contiguous in the book's text with ZERO skipped words!
-            if (unfinishedSentence && !isLikelyHeadingText(prev.quote) && !bigVerticalBreak) {
-              shouldMerge = true;
-              mergeGap = gapCompact;
-              useExactPageSlice = true;
-            }
+        const firstIsTarget = tSpan.rawStart <= cSpan.rawStart;
+        const first = firstIsTarget ? target : cur;
+        const second = firstIsTarget ? cur : target;
+        const fSpan = firstIsTarget ? tSpan : cSpan;
+        const sSpan = firstIsTarget ? cSpan : tSpan;
+        const gapRaw = rawPageText.slice(fSpan.rawEnd, sSpan.rawStart);
+        const hasParagraphBreak = /\n\s*\n/.test(gapRaw);
+        const gapCompact = gapRaw.replace(/\s+/g, ' ').trim();
+        const gapHasWords = /[a-zA-Z0-9ëçËÇ]/.test(gapCompact);
+        const unfinishedSentence = !quoteEndsSentence(first.quote);
+
+        if (!hasParagraphBreak && !gapHasWords && gapCompact.length <= 4) {
+          if (unfinishedSentence && !isLikelyHeadingText(first.quote) && !bigVerticalBreak) {
+            const fuzzy = Boolean(fSpan.fuzzySpacing || sSpan.fuzzySpacing);
+            return {
+              mode: fuzzy ? 'join' : 'slice',
+              first,
+              second,
+              gap: gapCompact,
+              tSpan,
+              cSpan,
+            };
           }
         }
-      } else if (!requirePageText && !rawPageText && prev._geom && cur._geom && !fontMismatch) {
-        // Check B: Geometric adjacency fallback (same line or immediately next line)
-        const a = prev._geom.last;
+      }
+
+      // Check B: Geometric overlap/containment (catches single words inside a highlighted sentence even if PDF text differs!)
+      if (!requirePageText && !fontMismatch && geoOverlap >= 0.45) {
+        if (isWordBoundarySubstring(cur.quote, target.quote)) {
+          return { mode: 'keep-target', tSpan, cSpan };
+        }
+        if (isWordBoundarySubstring(target.quote, cur.quote)) {
+          return { mode: 'keep-cur', tSpan, cSpan };
+        }
+        return { mode: 'join', first: target, second: cur, gap: '', tSpan, cSpan };
+      }
+
+      // Check C: Word-boundary substring containment when rects are absent (legacy highlights)
+      if (!requirePageText && !fontMismatch && (!target.rectsFrac || !cur.rectsFrac)) {
+        if (target.quote.length > cur.quote.length && isWordBoundarySubstring(cur.quote, target.quote)) {
+          return { mode: 'keep-target', tSpan, cSpan };
+        }
+        if (cur.quote.length > target.quote.length && isWordBoundarySubstring(target.quote, cur.quote)) {
+          return { mode: 'keep-cur', tSpan, cSpan };
+        }
+      }
+
+      // Check D: Geometric adjacency fallback when pageText span is unavailable
+      if (!requirePageText && (!tSpan || !cSpan) && target._geom && cur._geom && !fontMismatch) {
+        const a = target._geom.last;
         const b = cur._geom.first;
         const lineH = Math.max(a.h, b.h, 0.012);
         const sameLine =
           Math.abs(a.y - b.y) <= lineH * 0.55 &&
-          b.x <= a.x + a.w + lineH * 0.35 &&
+          b.x <= a.x + a.w + lineH * 0.9 &&
           b.x >= a.x - lineH * 0.4;
-        if (sameLine && !isLikelyHeadingText(prev.quote)) {
-          if (unfinishedSentence) {
-            shouldMerge = true;
-          }
+        const dy = b.y - (a.y + a.h);
+        const nextLine = dy >= -lineH * 0.35 && dy <= lineH * 1.1;
+        if ((sameLine || nextLine) && !isLikelyHeadingText(target.quote) && !quoteEndsSentence(target.quote)) {
+          return { mode: 'join', first: target, second: cur, gap: '', tSpan, cSpan };
         }
       }
 
-      if (shouldMerge) {
-        if (useExactPageSlice && prev._span && cur._span) {
-          const sliceStart = Math.min(prev._span.rawStart, cur._span.rawStart);
-          const sliceEnd = Math.max(prev._span.rawEnd, cur._span.rawEnd);
-          const sliced = cleanContinuousQuoteText(rawPageText.slice(sliceStart, sliceEnd));
-          prev.quote = sliced || joinContinuousQuoteParts(prev.quote, cur.quote, mergeGap);
-          prev._span = { rawStart: sliceStart, rawEnd: sliceEnd };
-        } else {
-          prev.quote = joinContinuousQuoteParts(prev.quote, cur.quote, mergeGap);
-          if (prev._span && cur._span) {
-            prev._span = {
-              rawStart: Math.min(prev._span.rawStart, cur._span.rawStart),
-              rawEnd: Math.max(prev._span.rawEnd, cur._span.rawEnd),
-            };
+      return null;
+    };
+
+    const mergeIntoTarget = (target, cur, decision) => {
+      if (decision.mode === 'keep-target' || decision.mode === 'absorb') {
+        // Keep target.quote untouched (it already contains cur cleanly!)
+      } else if (decision.mode === 'keep-cur') {
+        target.quote = cur.quote;
+      } else if (decision.mode === 'slice' && decision.tSpan && decision.cSpan) {
+        const sliceStart = Math.min(decision.tSpan.rawStart, decision.cSpan.rawStart);
+        const sliceEnd = Math.max(decision.tSpan.rawEnd, decision.cSpan.rawEnd);
+        const sliced = cleanContinuousQuoteText(rawPageText.slice(sliceStart, sliceEnd));
+        target.quote =
+          sliced || joinContinuousQuoteParts(decision.first.quote, decision.second.quote, decision.gap);
+      } else {
+        target.quote = joinContinuousQuoteParts(decision.first.quote, decision.second.quote, decision.gap);
+      }
+
+      if (decision.tSpan && decision.cSpan) {
+        target._span = {
+          rawStart: Math.min(decision.tSpan.rawStart, decision.cSpan.rawStart),
+          rawEnd: Math.max(decision.tSpan.rawEnd, decision.cSpan.rawEnd),
+          fuzzySpacing: Boolean(decision.tSpan.fuzzySpacing || decision.cSpan.fuzzySpacing),
+        };
+      } else if (decision.cSpan && !target._span) {
+        target._span = decision.cSpan;
+      }
+
+      target.note = combineNotesText(target.note, cur.note);
+      target.rectsFrac = mergeRectsFracLists(target.rectsFrac, cur.rectsFrac);
+      target._geom = getRectsGeometry(target.rectsFrac);
+      target.mergedIds = Array.from(new Set([...target.mergedIds, ...cur.mergedIds]));
+      target.createdAt = Math.min(target.createdAt || Date.now(), cur.createdAt || Date.now());
+    };
+
+    for (const cur of items) {
+      let mergedIntoIdx = -1;
+      for (let i = pageMerged.length - 1; i >= 0; i--) {
+        const decision = canMergePair(pageMerged[i], cur);
+        if (decision) {
+          mergeIntoTarget(pageMerged[i], cur, decision);
+          mergedIntoIdx = i;
+          break;
+        }
+      }
+      if (mergedIntoIdx === -1) {
+        pageMerged.push(cur);
+      } else {
+        // Check if the newly expanded item now bridges another existing item on this page!
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (let j = pageMerged.length - 1; j >= 0; j--) {
+            if (j === mergedIntoIdx) continue;
+            const bridge = canMergePair(pageMerged[mergedIntoIdx], pageMerged[j]);
+            if (bridge) {
+              mergeIntoTarget(pageMerged[mergedIntoIdx], pageMerged[j], bridge);
+              pageMerged.splice(j, 1);
+              if (j < mergedIntoIdx) mergedIntoIdx--;
+              changed = true;
+              break;
+            }
           }
         }
-        prev.note = combineNotesText(prev.note, cur.note);
-        prev.rectsFrac = mergeRectsFracLists(prev.rectsFrac, cur.rectsFrac);
-        prev._geom = getRectsGeometry(prev.rectsFrac);
-        prev.mergedIds = Array.from(new Set([...prev.mergedIds, ...cur.mergedIds]));
-        prev.createdAt = Math.min(prev.createdAt || Date.now(), cur.createdAt || Date.now());
-      } else {
-        pageMerged.push(cur);
       }
     }
 
     for (const item of pageMerged) {
-      const { _span, _geom, ...cleanItem } = item;
+      const { _span, _rawMatch, _geom, ...cleanItem } = item;
       result.push(cleanItem);
     }
   }
