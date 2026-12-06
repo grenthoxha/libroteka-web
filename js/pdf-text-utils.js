@@ -44,3 +44,16 @@ export function mergeMarkerFragments(words) {
   }
   return result;
 }
+
+export function findOriginalPageFont(fonts, profile = {}) {
+  const normalized = String(profile.cleanName || '').replace(/[-_](Identity-[HV]|WinAnsi|MacRoman)$/i, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const exact = fonts.find((font) =>
+    (normalized && font.normKey === normalized) ||
+    (profile.realPdfName && font.rawBase === profile.realPdfName)
+  );
+  if (exact) return exact;
+  // A matching style alone cannot identify one font among several different families.
+  if (normalized || fonts.length !== 1) return null;
+  const only = fonts[0];
+  return ['isMono', 'isSerif', 'isBold', 'isItalic'].every((key) => Boolean(only[key]) === Boolean(profile[key])) ? only : null;
+}

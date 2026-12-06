@@ -542,6 +542,7 @@ export class GitHubDatabase {
       'README.md',
       'capacitor.config.json',
       'package.json',
+      'scripts/configure-android.cjs',
       'index.html',
       'manifest.json',
       'sw.js',
@@ -550,6 +551,7 @@ export class GitHubDatabase {
       'icons/icon-192.png',
       'icons/icon-512.png',
       'js/app.js',
+      'js/app-version.js',
       'js/flashcards.js',
       'js/github-db.js',
       'js/pdf-direct-editor.js',
@@ -642,6 +644,7 @@ export class GitHubDatabase {
       '.gitignore',
       'capacitor.config.json',
       'package.json',
+      'scripts/configure-android.cjs',
     ]);
     const safeRuntimeJs =
       "export const BUILTIN_DB_CONFIG = { owner: '', repo: '', branch: 'main', token: '' };\n";

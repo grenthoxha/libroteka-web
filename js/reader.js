@@ -17,7 +17,7 @@ import {
   renderPageThumbnail,
   computePdfHighlightRects,
   renderPdfTextLayer,
-} from './pdf-engine.js?v=44';
+} from './pdf-engine.js?v=51';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -38,7 +38,7 @@ import {
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
 } from './reader-extras.js?v=49';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=47';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=51';
 import { mergeMarkerFragments } from './pdf-text-utils.js';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
@@ -1242,6 +1242,7 @@ export class BookReader {
 
     this.book = book;
     this.mode = settings.readerMode || 'pdf';
+    this.autoCrop = settings.pdfAutoCrop ?? (window.innerWidth <= 820);
     this.scrollMode = false;
     this.el.scrollModeBtn.classList.remove('active');
     this.el.scrollWrap.hidden = true;
@@ -1530,6 +1531,8 @@ export class BookReader {
     ];
 
     const words = [];
+    const textLayerRect = this.el.pdfTextLayer.getBoundingClientRect();
+    const textSpans = new Map([...this.el.pdfTextLayer.querySelectorAll('[data-pdf-item-index]')].map((span) => [Number(span.dataset.pdfItemIndex), span]));
     const textItems = this.lastTextContent.items || [];
     for (let itemIndex = 0; itemIndex < textItems.length; itemIndex++) {
       const item = textItems[itemIndex];
@@ -1556,9 +1559,24 @@ export class BookReader {
         const wText = m[0];
         const preW = mCtx.measureText(str.slice(0, m.index)).width * scaleRatio;
         const wordW = Math.max(6, mCtx.measureText(wText).width * scaleRatio);
-        const left = itemLeft + preW;
-        const top = itemTop;
-        if (left + wordW < 0 || left > maxW || top + itemH < 0 || top > maxH) continue;
+        let left = itemLeft + preW;
+        let top = itemTop;
+        let width = wordW;
+        let height = itemH;
+        const textNode = textSpans.get(itemIndex)?.firstChild;
+        if (textNode?.nodeType === Node.TEXT_NODE && textNode.length >= m.index + wText.length) {
+          const range = document.createRange();
+          range.setStart(textNode, m.index);
+          range.setEnd(textNode, m.index + wText.length);
+          const bounds = range.getBoundingClientRect();
+          if (bounds.width > 0 && bounds.height > 0) {
+            left = bounds.left - textLayerRect.left;
+            top = bounds.top - textLayerRect.top;
+            width = bounds.width;
+            height = bounds.height;
+          }
+        }
+        if (left + width < 0 || left > maxW || top + height < 0 || top > maxH) continue;
         words.push({
           text: wText,
           itemIndex,
@@ -1566,10 +1584,10 @@ export class BookReader {
           spaceAfter: /\s/.test(str[m.index + wText.length] || '') || Boolean(item.hasEOL),
           left,
           top,
-          width: wordW,
-          height: itemH,
-          cx: left + wordW / 2,
-          cy: top + itemH / 2,
+          width,
+          height,
+          cx: left + width / 2,
+          cy: top + height / 2,
         });
       }
     }
@@ -2380,6 +2398,7 @@ export class BookReader {
   // --- Notes & Colored Highlights ---
   openNoteModal(prefillQuote = '', existingHighlightId = null, group = null) {
     if (!this.book) return;
+    document.getElementById('noteFormFeedback').hidden = true;
     this.editingHighlightId = existingHighlightId;
     this.noteDraftRects = prefillQuote ? this.selectedRectsCache?.map((r) => ({ ...r })) : null;
     this.editingHighlightIds = group?.mergedIds || (existingHighlightId ? [existingHighlightId] : []);
@@ -2439,6 +2458,10 @@ export class BookReader {
       this.editingHighlightId = null;
       this.el.noteModal.hidden = true;
     } catch (err) {
+      const feedback = document.getElementById('noteFormFeedback');
+      feedback.textContent = `Shënimi nuk u ruajt. Teksti yt mbeti këtu. ${err.message}`;
+      feedback.hidden = false;
+      feedback.scrollIntoView({ block: 'nearest' });
       this.callbacks.notify(`Shënimi nuk u ruajt. Teksti yt mbeti këtu: ${err.message}`, 'error');
     } finally {
       this.savingNote = false;
@@ -3017,6 +3040,9 @@ export class BookReader {
     if (this.mode !== 'pdf') this.setMode('pdf');
     if (this.scrollMode) this.toggleScrollMode();
     this.autoCrop = !this.autoCrop;
+    const settings = this.callbacks.getSettings();
+    settings.pdfAutoCrop = this.autoCrop;
+    this.callbacks.saveSettings(settings);
     this.el.autoCropBtn.classList.toggle('active', this.autoCrop);
     this.zoomMode = 'fit';
     this.callbacks.notify(this.autoCrop ? 'Heqja e margjinave u aktivizua.' : 'Margjinat normale.');
@@ -4267,6 +4293,10 @@ export class BookReader {
     if (!container) return;
 
     const frag = document.createDocumentFragment();
+    const undoSlot = document.createElement('div');
+    undoSlot.className = 'note-undo-slot';
+    undoSlot.setAttribute('aria-live', 'polite');
+    frag.appendChild(undoSlot);
 
     const status = document.createElement('p');
     status.className = 'muted-sm';
@@ -4342,6 +4372,7 @@ export class BookReader {
 
     container.innerHTML = '';
     container.appendChild(frag);
+    this.callbacks.onNotesViewRendered?.();
   }
 
   renderMatchesDrawer() {

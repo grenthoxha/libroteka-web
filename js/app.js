@@ -10,9 +10,10 @@
  *  - Fullscreen Reader Pro, Split-Screen, Flashcards, Quote Cards & GitHub DB Sync
  */
 
-import { storage } from './storage.js?v=47';
-import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=44';
-import { GitHubDatabase } from './github-db.js?v=47';
+import { storage } from './storage.js?v=51';
+import { APP_VERSION } from './app-version.js';
+import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=51';
+import { GitHubDatabase } from './github-db.js?v=51';
 import {
   searchAllBooks,
   escapeHtml,
@@ -20,7 +21,7 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=50';
+import { BookReader } from './reader.js?v=51';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
@@ -63,6 +64,7 @@ const state = {
   syncAgain: false,
   syncRetryDelay: 15000,
   lastSuccessfulSync: 0,
+  noteUndo: [],
 };
 
 let githubDb = new GitHubDatabase(state.settings.github);
@@ -1578,22 +1580,56 @@ function refreshReaderNotes(book) {
     reader.renderNotesPreviewList();
     if (!reader.el.notesPreviewPdfStage.hidden) reader.renderNotesPreviewPdf();
   }
+  renderNoteUndoActions();
+}
+
+function renderNoteUndoActions() {
+  document.querySelectorAll('.note-undo-slot').forEach((slot) => {
+    slot.replaceChildren();
+    for (const item of state.noteUndo) {
+      const row = document.createElement('div');
+      row.className = 'note-undo-message';
+      const text = document.createElement('span');
+      text.textContent = `Shënimi u fshi · ${item.title}`;
+      row.appendChild(text);
+      const undo = document.createElement('button');
+      undo.type = 'button'; undo.textContent = 'Zhbëj';
+      undo.className = 'btn btn-secondary btn-sm';
+      undo.dataset.noteUndo = item.id;
+      undo.disabled = Boolean(item.busy);
+      undo.addEventListener('click', async () => {
+        if (item.busy) return;
+        item.busy = true;
+        renderNoteUndoActions();
+        try {
+          applySavedHighlights(item.bookId, await storage.restoreBookHighlights(item.bookId, item.removed));
+          state.noteUndo = state.noteUndo.filter((entry) => entry !== item);
+        } catch (err) {
+          item.title = `Rikthimi dështoi: ${err.message}`;
+        } finally {
+          item.busy = false;
+          renderNoteUndoActions();
+        }
+      });
+      row.appendChild(undo);
+      const close = document.createElement('button');
+      close.type = 'button'; close.className = 'btn btn-ghost btn-sm';
+      close.textContent = '×'; close.setAttribute('aria-label', 'Mbyll mundësinë e rikthimit');
+      close.addEventListener('click', () => {
+        state.noteUndo = state.noteUndo.filter((entry) => entry !== item);
+        renderNoteUndoActions();
+      });
+      row.appendChild(close); slot.appendChild(row);
+    }
+  });
 }
 
 async function deleteBookHighlights(bookId, ids) {
   const { book, removed } = await storage.removeBookHighlights(bookId, ids);
   applySavedHighlights(bookId, book);
   if (!removed.length) return;
-  notify(removed.length === 1 ? 'Shënimi u fshi.' : 'Shënimi dhe pjesët e tij u fshinë.', 'info', {
-    actionLabel: 'Zhbëj',
-    action: async () => {
-      const restored = await storage.restoreBookHighlights(bookId, removed);
-      applySavedHighlights(bookId, restored);
-      notify('Shënimi u rikthye.', 'success');
-      const target = [...el.notesViewListStage.querySelectorAll('[data-note-id]')].find((node) => node.dataset.noteId === removed[0].id);
-      target?.querySelector('[data-act="jump"]')?.focus({ preventScroll: true });
-    },
-  });
+  state.noteUndo.push({ id: `${Date.now()}-${Math.random()}`, bookId, title: book.title, removed });
+  renderNoteUndoActions();
 }
 
 function scheduleCatalogGitHubSync(message = 'Përditëso katalogun Libroteka', delay = 800) {
@@ -1776,6 +1812,16 @@ async function syncWithGitHub({ silent = false } = {}) {
 // ============================================================================
 
 function bindAppEvents() {
+  document.getElementById('appVersionLabel').textContent = `Libroteka ${APP_VERSION}`;
+  const syncVisibleViewport = () => {
+    const viewport = window.visualViewport;
+    document.documentElement.style.setProperty('--visible-height', `${viewport?.height || window.innerHeight}px`);
+    document.documentElement.style.setProperty('--visible-top', `${viewport?.offsetTop || 0}px`);
+  };
+  syncVisibleViewport();
+  window.visualViewport?.addEventListener('resize', syncVisibleViewport);
+  window.visualViewport?.addEventListener('scroll', syncVisibleViewport);
+  window.addEventListener('resize', syncVisibleViewport);
   window.addEventListener('online', () => scheduleCatalogGitHubSync());
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' || state.books.some((book) => book.notesSyncPending)) {
@@ -2121,6 +2167,7 @@ async function init() {
     },
     onHighlightsChange: saveBookHighlights,
     onDeleteHighlights: deleteBookHighlights,
+    onNotesViewRendered: renderNoteUndoActions,
     getNotesSyncStatus: notesSyncMessage,
     onSaveBookTextOcr: async (bookId, updatedPages) => {
       const book = state.books.find((b) => b.id === bookId);

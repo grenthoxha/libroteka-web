@@ -56,15 +56,19 @@ Rekomandohet të krijosh një repository **PRIVAT** veçmas për librat e tu (p.
 - `library/texts/<id>.json` — Teksti i nxjerrë faqe-për-faqe (disa KB), që telefoni Android të mund të kërkojë menjëherë në **të gjithë librat** pa shkarkuar qindra MB PDF.
 - `library/pdfs/<id>.pdf` — Skedari PDF (shkarkohet në telefon vetëm kur hap atë libër dhe ruhet në cache offline).
 
-## Shënimet dhe redaktimi PDF (v47)
+## Shënimet dhe redaktimi PDF (1.1.51)
 
-Shënimet hapen fillimisht si listë e lexueshme, në telefon dhe në kompjuter. Fusha e kërkimit gjen citate dhe komente brenda librit të zgjedhur, edhe pa shkruar ë/ç. **Hap faqen** të çon te referenca; **Ndrysho** hap shënimin. **Fshi** shoqërohet me **Zhbëj** në njoftim, edhe brenda lexuesit. Zhbërja mbetet e disponueshme derisa ta përdorësh ose ta mbyllësh njoftimin; rihapja e aplikacionit e mbyll atë.
+Shënimet hapen fillimisht si listë e lexueshme, në telefon dhe në kompjuter. Fusha e kërkimit gjen citate dhe komente brenda librit të zgjedhur, edhe pa shkruar ë/ç. **Hap faqen** të çon te referenca; **Ndrysho** hap shënimin. **Fshi** shoqërohet me një rresht **Zhbëj** brenda faqes, edhe brenda lexuesit. Nuk përdoren njoftime të zeza lundruese. Zhbërja mbetet e disponueshme derisa ta përdorësh ose ta mbyllësh; rihapja e aplikacionit e mbyll atë.
 
 Shënimet ruhen fillimisht në pajisje. Formulari mbyllet vetëm pasi ruajtja lokale të ketë përfunduar; nëse ruajtja dështon, teksti mbetet në formular për ta riprovuar. Butoni **+ Shënim** gjendet drejtpërdrejt te lexuesi; **Mjete** përmban redaktimin PDF dhe mjetet dytësore.
+
+Në telefon margjinat bosh hiqen fillimisht për ta afruar tekstin. Zgjedhja manuale te **Mjete → Hiq margjinat** ruhet në atë pajisje. Theksimi mat kufijtë e fjalëve nga e njëjta shtresë teksti që shfaqet mbi PDF, për të shmangur llogaritje të ndryshme. Formulari i shënimit përshtatet me lartësinë e dukshme të ekranit; gabimi i ruajtjes shfaqet pranë tekstit, jo vetëm në konsolë.
 
 Statusi te Shënimet tregon nëse ndryshimet janë lokale, në pritje apo të sinkronizuara. Me sinkronizimin automatik aktiv, dështimet riprovohen dhe ndryshimet e mbetura dërgohen pas rihapjes. Te **Më shumë** gjenden eksporti PDF dhe **Sinkronizo tani**, i cili punon edhe kur sinkronizimi automatik është çaktivizuar. **Cilësimet** janë të dukshme në navigim; **Pajisjet** hap të njëjtin konfigurim. Ndryshimet bashkohen për secilin shënim; fshirjet ruhen në katalog që një pajisje me të dhëna të vjetra të mos i rikthejë.
 
 Përzgjedhja ruan hapësirat mes fjalëve dhe pjesët me ngjyra ose komente të ndryshme mbeten të ndara. Në redaktimin PDF, **Origjinali (Auto)** ruan fontin e secilës pjesë, përfshirë bold/italic. Nëse fonti origjinal nuk mund të përdoret ose nuk përmban shkronjat e nevojshme, ndryshimi nuk ruhet me një font tjetër pa zgjedhjen tënde: përdor **+ Font** për të instaluar fontin origjinal `.ttf/.otf`, ose zgjidh vetë një font tjetër.
+
+Përputhja e fontit përdor emrin e saktë. Një font si Arial Bold nuk zgjidhet si zëvendësim për Arial thjesht sepse emrat ngjajnë. Fontet e nxjerra nga libra të ndryshëm kanë emra të veçantë në pamjen e redaktimit. Në ekran të vogël mjetet dytësore të redaktorit janë te **Mjetet**, ndërsa ruajtja, krahasimi dhe anulimi mbeten të dukshme.
 
 Gjatë theksimit shfaqet teksti që po përzgjidhet. Prekja me dy gishta anulon përzgjedhjen në proces. **Shiko origjinalin / Shiko ndryshimet** krahason faqen me pamjen e redaktuar përpara ruajtjes; problemet me fontin shfaqen pranë redaktorit. **Pamja PDF** e shënimeve ka kontrolle të dukshme zmadhimi për kontrollin dhe printimin.
 
@@ -75,6 +79,8 @@ Pjesët e vjetra që lidhen me siguri bashkohen automatikisht gjatë ngarkimit t
 Përpara bashkimit ruhet një kopje lokale e pjesëve origjinale. **Zhbëj bashkimin** rikthen pjesët e bashkimit të fundit dhe ruan shënimet e tjera të shtuara më pas. Nëse e ke ndryshuar ose fshirë vetë shënimin e bashkuar, zhbërja automatike ndalet që të mos mbishkruajë punën e re; kopja mbetet në pajisje. Kopja rezervë nuk dërgohet në GitHub.
 
 Për sinkronizimin e ri, përditëso aplikacionin në të dyja pajisjet. Ndryshimi i skedarëve lokalë nuk përditëson vetvetiu një APK të instaluar ose faqen e publikuar; ato duhen rindërtuar/publikuar.
+
+Numri **Libroteka 1.1.51** shfaqet te Cilësimet. Ndërtimi Android merr versionName/versionCode nga package.json përmes `npm run configure-android`, pas `npx cap sync android`. Ky hap përgatit metadatat e versionit; një APK kërkon ende Java/Android SDK ose ekzekutimin e workflow-t në GitHub.
 
 ## Kontrollet e zhvillimit
 

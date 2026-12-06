@@ -330,7 +330,7 @@ function detectContentBounds(offscreenCanvas, regionX = 0, regionW = offscreenCa
     }
   }
 
-  if (!foundInk || maxX - minX < regionW * 0.12 || maxY - minY < h * 0.08) {
+  if (!foundInk || maxX - minX < regionW * 0.12) {
     // Blank or nearly blank page -> don't over-crop
     return {
       x: regionX,
@@ -345,9 +345,10 @@ function detectContentBounds(offscreenCanvas, regionX = 0, regionW = offscreenCa
   const padY = Math.round(h * 0.022);
 
   const cx = Math.max(0, minX - padX);
-  const cy = Math.max(0, minY - padY);
+  const shortContent = maxY - minY < h * 0.08;
+  const cy = shortContent ? 0 : Math.max(0, minY - padY);
   const cx2 = Math.min(regionW, maxX + padX);
-  const cy2 = Math.min(h, maxY + padY);
+  const cy2 = shortContent ? h : Math.min(h, maxY + padY);
 
   return {
     x: regionX + cx,
@@ -803,7 +804,7 @@ export function renderPdfTextLayer(textContent, viewport, containerEl, cropTrans
   let lastY = null;
   let lastRight = null;
 
-  for (const item of textContent.items) {
+  for (const [itemIndex, item] of textContent.items.entries()) {
     if (typeof item.str !== 'string' || !item.str.length) continue;
 
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
@@ -828,6 +829,7 @@ export function renderPdfTextLayer(textContent, viewport, containerEl, cropTrans
 
     const span = document.createElement('span');
     span.className = 'pdf-text-span';
+    span.dataset.pdfItemIndex = String(itemIndex);
     span.textContent = item.str;
     span.style.left = `${left.toFixed(2)}px`;
     span.style.top = `${top.toFixed(2)}px`;
@@ -842,7 +844,7 @@ export function renderPdfTextLayer(textContent, viewport, containerEl, cropTrans
       mCtx.font = metrics.cssFont;
       const measured = mCtx.measureText(item.str).width;
       if (measured > 0) {
-        const scaleX = Math.max(0.5, Math.min(2.2, targetWidth / measured));
+        const scaleX = targetWidth / measured;
         transforms.push(`scaleX(${scaleX.toFixed(4)})`);
       }
     }

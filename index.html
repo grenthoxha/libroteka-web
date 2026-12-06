@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/styles.css?v=48" />
+  <link rel="stylesheet" href="./css/styles.css?v=51" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -265,6 +265,7 @@
           </div>
 
           <div class="notes-storage-status"><p class="muted-sm" data-notes-sync-status role="status" aria-live="polite"></p><button type="button" class="btn btn-ghost btn-sm" data-view="settings">Pajisjet</button></div>
+          <div class="note-undo-slot" aria-live="polite"></div>
           <div class="notes-view-toolbar" id="notesViewToolbar" hidden>
             <div class="notes-preview-tabs" role="tablist">
               <button type="button" class="notes-preview-tab active" id="notesViewTabList" role="tab" aria-selected="true">Shënimet</button>
@@ -314,6 +315,7 @@
           <div class="page-header">
             <div>
               <h1 class="page-title">GitHub Databaza</h1>
+              <p id="appVersionLabel" class="muted-sm"></p>
               <p class="page-subtitle">Librat dhe shënimet ruhen në këtë pajisje. Lidhe një herë me GitHub që t’i kesh edhe në pajisjet e tjera; mund të përdorësh edhe kodin QR të pajisjes së lidhur.</p>
             </div>
           </div>
@@ -613,9 +615,16 @@
     <!-- Direct-on-PDF Visual Editor Toolbar (collapsible) -->
     <div class="pdf-edit-toolbar" id="pdfEditToolbar" hidden>
       <div class="pdf-edit-group">
+        <details class="pdf-edit-mode-menu">
+          <summary class="btn-reader-sm">Mjetet</summary>
+          <div class="pdf-edit-mode-options">
         <button type="button" class="btn-reader-sm active" id="pdfEditModeReplaceBtn" title="Edito direkt gjithë faqen PDF — kliko kudo mbi tekst">✎ Edito faqen</button>
         <button type="button" class="btn-reader-sm" id="pdfEditModeMoveBtn" title="Zvarrit çdo tekst ose zgjidh çdo imazh/zonë për t'ia ndryshuar vendin">✥ Lëviz</button>
         <button type="button" class="btn-reader-sm" id="pdfEditModeAddBtn" title="Kliko kudo mbi faqen PDF për të shtuar tekst të ri">+ Shto tekst</button>
+        <button type="button" class="btn-reader-sm" id="pdfEditUndoBtn" disabled>Zhbëj ndryshimin</button>
+        <button type="button" class="btn-reader-sm" id="pdfEditDownloadBtn">Shkarko PDF-në</button>
+          </div>
+        </details>
         <select id="pdfEditFontSelect" class="reader-font-select" aria-label="Fonti PDF">
           <option value="auto">Origjinali (Auto)</option>
           <option value="sans">Sans (Unicode)</option>
@@ -641,8 +650,6 @@
       <div class="pdf-edit-group pdf-edit-actions-group">
         <span class="pdf-edit-badge" id="pdfEditPatchCount">Kliko mbi tekst</span>
         <button type="button" class="btn-reader-sm" id="pdfEditCompareBtn" aria-pressed="false">Shiko origjinalin</button>
-        <button type="button" class="btn-reader-sm" id="pdfEditUndoBtn" disabled title="Zhbëj ndryshimin e fundit">↩ Undo</button>
-        <button type="button" class="btn-reader-sm" id="pdfEditDownloadBtn" title="Shkarko skedarin PDF">⬇<span class="hide-on-mobile"> Shkarko PDF</span></button>
         <button type="button" class="btn-reader-sm" id="pdfEditCancelBtn">Anulo</button>
         <button type="button" class="btn btn-primary btn-sm" id="pdfEditSaveBtn" disabled>Ruaj në PDF</button>
       </div>
@@ -886,6 +893,7 @@
         </div>
 
         <div class="notes-preview-body" id="notesPreviewBody">
+          <div class="note-undo-slot" aria-live="polite"></div>
           <div class="notes-preview-pdf-stage" id="notesPreviewPdfStage"></div>
           <div class="notes-preview-list-stage" id="notesPreviewListStage" hidden></div>
         </div>
@@ -1102,6 +1110,7 @@
         <button type="button" class="btn-reader-sm" id="closeNoteModalBtn">&times;</button>
       </div>
       <p class="muted-sm" id="noteModalMeta" style="margin-bottom: 12px;"></p>
+      <p id="noteFormFeedback" class="form-feedback" role="alert" hidden></p>
       <form id="noteForm" class="settings-form">
         <div class="form-group">
           <label for="noteQuoteInput">Citati / Teksti (opsional)</label>
@@ -1185,6 +1194,6 @@
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="./js/app.js?v=50"></script>
+  <script type="module" src="./js/app.js?v=51"></script>
 </body>
 </html>

@@ -4930,3 +4930,24 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* Keep note feedback beside the form; no floating black notifications. */
+.form-feedback { padding: 12px; border: 1px solid #c76f4b; border-radius: 10px; color: var(--text); background: var(--accent-soft); line-height: 1.5; }
+.note-undo-slot:empty { display: none; }
+.note-undo-message { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin: 8px 0; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); color: var(--text); }
+.note-undo-message > span { flex: 1; font-size: 0.9rem; overflow-wrap: anywhere; }
+.note-undo-message > button { flex-shrink: 0; min-height: 44px; }
+#noteModal { top: var(--visible-top, 0px); bottom: auto; height: var(--visible-height, 100dvh); padding: 12px; }
+#noteModal .modal-card { max-height: calc(var(--visible-height, 100dvh) - 24px); overflow-y: auto; overscroll-behavior: contain; }
+#noteModal .form-actions { position: sticky; bottom: -22px; padding: 12px 0; background: var(--surface); }
+#noteModal textarea { font-size: 16px; line-height: 1.5; }
+.pdf-edit-mode-menu > summary { display: flex; align-items: center; min-height: 44px; list-style: none; cursor: pointer; }
+.pdf-edit-mode-menu > summary::-webkit-details-marker { display: none; }
+.pdf-edit-mode-options { position: fixed; z-index: 250; padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-lg); }
+.pdf-edit-mode-options > button { min-height: 44px; }
+@media (max-width: 820px) {
+  .pdf-edit-toolbar #pdfEditSaveBtn { flex: 1 1 auto; flex-basis: auto; width: auto; min-height: 44px; order: -1; }
+  .pdf-edit-toolbar #pdfEditCancelBtn { margin-left: 0; }
+  .pdf-edit-actions-group { flex-wrap: nowrap; }
+  .pdf-edit-feedback { max-height: 66px; }
+}

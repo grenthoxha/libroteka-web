@@ -20,8 +20,8 @@
  */
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
-import { storage } from './storage.js?v=47';
-import { fragmentSeparator } from './pdf-text-utils.js';
+import { storage } from './storage.js?v=51';
+import { fragmentSeparator, findOriginalPageFont } from './pdf-text-utils.js?v=51';
 
 const BUILTIN_FONTS = {
   sans: {
@@ -2171,6 +2171,9 @@ export class PdfDirectEditor {
   }
 
   bindEvents() {
+    this.el.toolbar.querySelector('.pdf-edit-mode-options').addEventListener('click', (event) => {
+      if (event.target.closest('button')) this.el.toolbar.querySelector('details').open = false;
+    });
     this.el.compareBtn.addEventListener('click', () => this.toggleOriginalPreview());
     this.el.modeEditBtn?.addEventListener('click', () => this.setTool('edit-text'));
     this.el.modeMoveBtn?.addEventListener('click', () => this.setTool('move'));
@@ -2575,7 +2578,7 @@ export class PdfDirectEditor {
         const pageFonts = inspectPageFonts(pdfPage, PDFLib, fontkit);
         for (const pf of pageFonts) {
           if (pf.usableFontBytes) {
-            const safeId = `${targetPageNum}_${pf.resName}_${pf.normKey.slice(0, 18)}`.replace(/[^a-zA-Z0-9_]/g, '');
+            const safeId = `${ctx.book?.id || 'book'}_${ctx.book?.fileSize || 0}_${targetPageNum}_${pf.resName}_${pf.normKey.slice(0, 18)}`.replace(/[^a-zA-Z0-9_]/g, '');
             const faceName = `LibrotekaEmb_${safeId}`;
             const ok = await registerCssFontFace(faceName, pf.usableFontBytes, {
               weight: pf.isBold ? '700' : '400',
@@ -2588,28 +2591,7 @@ export class PdfDirectEditor {
         if (!this.active) return;
         for (const blk of blocksSnapshot) {
           const prof = blk.fontProfile || {};
-          const targetNorm = (prof.cleanName || '')
-            .replace(/[-_](Identity-[HV]|WinAnsi|MacRoman)$/i, '')
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, '');
-          const matched =
-            (targetNorm &&
-              pageFonts.find(
-                (f) =>
-                  f.normKey === targetNorm ||
-                  (f.rawBase && f.rawBase === prof.realPdfName) ||
-                  (targetNorm.length >= 5 &&
-                    f.normKey.length >= 5 &&
-                    (f.normKey.includes(targetNorm) || targetNorm.includes(f.normKey)))
-              )) ||
-            (!targetNorm && pageFonts.find(
-              (f) =>
-                f.isMono === Boolean(prof.isMono) &&
-                f.isSerif === Boolean(prof.isSerif) &&
-                f.isBold === Boolean(prof.isBold) &&
-                f.isItalic === Boolean(prof.isItalic)
-            )) ||
-            null;
+          const matched = findOriginalPageFont(pageFonts, prof);
           if (!matched) continue;
 
           // Enrich live block profile with TRUE PDF /FontDescriptor /Flags
@@ -3135,25 +3117,7 @@ export class PdfDirectEditor {
       .toLowerCase()
       .replace(/[^a-z0-9]/g, '');
 
-    // Locate the matching page font entry by EXACT real name first, then by flags/style
-    const matchedPageFont =
-      (targetNorm &&
-        pageFonts.find(
-          (f) =>
-            f.normKey === targetNorm ||
-            (f.rawBase && f.rawBase === profile.realPdfName) ||
-            (targetNorm.length >= 5 &&
-              f.normKey.length >= 5 &&
-              (f.normKey.includes(targetNorm) || targetNorm.includes(f.normKey)))
-        )) ||
-      (!targetNorm && pageFonts.find(
-        (f) =>
-          f.isMono === Boolean(profile.isMono) &&
-          f.isSerif === Boolean(profile.isSerif) &&
-          f.isBold === Boolean(profile.isBold) &&
-          f.isItalic === Boolean(profile.isItalic)
-      )) ||
-      null;
+    const matchedPageFont = findOriginalPageFont(pageFonts, profile);
 
     // Enrich profile with TRUE PDF /FontDescriptor /Flags (Bit 2=Serif, Bit 7=Italic, FontWeight>=600=Bold)!
     const enrichedProfile = {
