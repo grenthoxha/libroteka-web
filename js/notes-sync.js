@@ -55,10 +55,70 @@ export function mergeBookRecords(remote, local) {
   // Pending work belongs to this device and is never taken from the server.
   if (local.notesSyncPending) merged.notesSyncPending = local.notesSyncPending;
   else delete merged.notesSyncPending;
+  if (local.notesRepairBackup) merged.notesRepairBackup = local.notesRepairBackup;
+  else delete merged.notesRepairBackup;
+  if (local.notesRepairReviewed) merged.notesRepairReviewed = true;
+  else delete merged.notesRepairReviewed;
   return merged;
 }
 
 export function catalogBook(book) {
-  const { notesSyncPending, ...record } = book;
+  const { notesSyncPending, notesRepairBackup, notesRepairReviewed, ...record } = book;
   return record;
+}
+
+export function repairHighlightGroups(book, groups, expectedHighlights, now = Date.now()) {
+  if (JSON.stringify(book.highlights || []) !== JSON.stringify(expectedHighlights)) {
+    throw new Error('Shënimet ndryshuan ndërkohë. Provo përsëri bashkimin.');
+  }
+  const byId = new Map((book.highlights || []).map((note) => [note.id, note]));
+  const originals = [];
+  const replacements = [];
+  const absorbed = new Set();
+  for (const group of groups) {
+    const ids = [...new Set(group.mergedIds || [])];
+    if (ids.length < 2) continue;
+    if (!ids.includes(group.id) || ids.some((id) => !byId.has(id) || absorbed.has(id))) {
+      throw new Error('Pjesët e këtij shënimi nuk mund të bashkohen.');
+    }
+    for (const id of ids) {
+      absorbed.add(id);
+      originals.push(byId.get(id));
+    }
+    const { mergedIds, ...replacement } = group;
+    replacements.push(replacement);
+  }
+  if (!replacements.length) return book;
+  const next = applyHighlightChanges(book, [
+    ...replacements, ...(book.highlights || []).filter((note) => !absorbed.has(note.id)),
+  ], now);
+  const replacementIds = new Set(replacements.map((note) => note.id));
+  next.notesRepairBackup = {
+    createdAt: now,
+    originals,
+    replacements: next.highlights.filter((note) => replacementIds.has(note.id)),
+  };
+  next.notesRepairReviewed = true;
+  return next;
+}
+
+export function undoHighlightRepair(book, now = Date.now()) {
+  const backup = book.notesRepairBackup;
+  if (!backup) return book;
+  const current = new Map((book.highlights || []).map((note) => [note.id, note]));
+  for (const replacement of backup.replacements) {
+    const note = current.get(replacement.id);
+    if (!note || noteContent(note) !== noteContent(replacement)) {
+      throw new Error('Shënimi i bashkuar është ndryshuar ose fshirë. Kopja e mëparshme ruhet në pajisje.');
+    }
+  }
+  const replacementIds = new Set(backup.replacements.map((note) => note.id));
+  const originalIds = new Set(backup.originals.map((note) => note.id));
+  const unrelated = (book.highlights || []).filter((note) => !replacementIds.has(note.id));
+  if (unrelated.some((note) => originalIds.has(note.id))) {
+    throw new Error('Një pjesë e vjetër është ndryshuar ndërkohë. Kopja e mëparshme ruhet në pajisje.');
+  }
+  const restored = applyHighlightChanges(book, [...backup.originals, ...unrelated], now);
+  delete restored.notesRepairBackup;
+  return restored;
 }

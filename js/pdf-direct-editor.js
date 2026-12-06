@@ -20,7 +20,7 @@
  */
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
-import { storage } from './storage.js?v=44';
+import { storage } from './storage.js?v=47';
 import { fragmentSeparator } from './pdf-text-utils.js';
 
 const BUILTIN_FONTS = {
@@ -1728,6 +1728,8 @@ export class PdfDirectEditor {
       downloadBtn: document.getElementById('pdfEditDownloadBtn'),
       cancelBtn: document.getElementById('pdfEditCancelBtn'),
       saveBtn: document.getElementById('pdfEditSaveBtn'),
+      compareBtn: document.getElementById('pdfEditCompareBtn'),
+      feedback: document.getElementById('pdfEditFeedback'),
     };
   }
 
@@ -1848,6 +1850,8 @@ export class PdfDirectEditor {
       if (this.activeBlockState) {
         this.applyStyleToActiveBlock({ fontKey: id });
       }
+      this.el.feedback.hidden = false;
+      this.el.feedback.textContent = `Fonti “${cleanName}” u shtua. Kontrollo pamjen përpara se ta ruash PDF-në.`;
 
       this.callbacks.notify(`Fonti "${cleanName}" u instalua dhe është gati për PDF!`, 'success');
     } catch (err) {
@@ -2167,6 +2171,7 @@ export class PdfDirectEditor {
   }
 
   bindEvents() {
+    this.el.compareBtn.addEventListener('click', () => this.toggleOriginalPreview());
     this.el.modeEditBtn?.addEventListener('click', () => this.setTool('edit-text'));
     this.el.modeMoveBtn?.addEventListener('click', () => this.setTool('move'));
     this.el.modeAddBtn?.addEventListener('click', () => this.setTool('add-text'));
@@ -2185,6 +2190,8 @@ export class PdfDirectEditor {
     this.el.sizeIncBtn?.addEventListener('click', () => this.adjustSelectedSize(1));
 
     this.el.fontSelect?.addEventListener('change', () => {
+      this.el.feedback.hidden = true;
+      if (this.previewingOriginal) this.toggleOriginalPreview();
       this.selectedFontKey = this.el.fontSelect.value;
       if (this.selectedFontKey in BUILTIN_FONTS) {
         const faceMap = {
@@ -2322,6 +2329,13 @@ export class PdfDirectEditor {
     this._savedSelection = null;
 
     this.el.toolbar.hidden = false;
+    this.previewingOriginal = false;
+    this.el.layer.style.visibility = '';
+    this.el.compareBtn.textContent = 'Shiko origjinalin';
+    this.el.compareBtn.setAttribute('aria-pressed', 'false');
+    this.el.feedback.hidden = false;
+    this.el.feedback.setAttribute('role', 'status');
+    this.el.feedback.textContent = 'Ndryshimet shfaqen këtu përpara ruajtjes. Përdor “Shiko origjinalin” për krahasim.';
     this.el.layer.hidden = false;
     this.refreshFontSelectOptions();
     if (this.el.colorSelect) {
@@ -2345,6 +2359,9 @@ export class PdfDirectEditor {
     this.activeBlockState = null;
     this._savedSelection = null;
     this.el.toolbar.hidden = true;
+    this.el.feedback.hidden = true;
+    this.el.layer.style.visibility = '';
+    this.previewingOriginal = false;
     this.el.layer.hidden = true;
     this.el.layer.innerHTML = '';
     this.callbacks.onExit?.();
@@ -2355,6 +2372,18 @@ export class PdfDirectEditor {
     if (this.activeBlockState?.editorEl) {
       this.activeBlockState.editorEl.blur();
     }
+  }
+
+  toggleOriginalPreview() {
+    if (!this.active) return;
+    this.previewingOriginal = !this.previewingOriginal;
+    this.el.layer.style.visibility = this.previewingOriginal ? 'hidden' : '';
+    this.el.compareBtn.textContent = this.previewingOriginal ? 'Shiko ndryshimet' : 'Shiko origjinalin';
+    this.el.compareBtn.setAttribute('aria-pressed', String(this.previewingOriginal));
+    this.el.feedback.hidden = false;
+    this.el.feedback.textContent = this.previewingOriginal
+      ? 'Po sheh faqen origjinale. Ndryshimet e tua ruhen në redaktor derisa të zgjedhësh “Ruaj në PDF”.'
+      : 'Po sheh ndryshimet e tua. Skedari përditësohet vetëm kur zgjedh “Ruaj në PDF”.';
   }
 
   setTool(tool, keepBlocks = true) {
@@ -3193,7 +3222,9 @@ export class PdfDirectEditor {
     }
 
     if (requestedKey === 'auto') {
-      throw new Error(`Fonti origjinal “${profile.cleanName || 'i panjohur'}” nuk mund të përdoret për këtë tekst. Instalo fontin origjinal me “+ Font” ose zgjidh një font tjetër për pjesën e ndryshuar.`);
+      const error = new Error(`Fonti origjinal “${profile.cleanName || 'i panjohur'}” nuk mund të përdoret për këtë tekst. Shto fontin origjinal me “+ Font” ose zgjidh një font tjetër; rezultatin e sheh para ruajtjes.`);
+      error.code = 'ORIGINAL_FONT_UNAVAILABLE';
+      throw error;
     }
 
     // Explicitly selected fallback fonts may use the nearest standard variant.
@@ -3572,7 +3603,13 @@ export class PdfDirectEditor {
       );
     } catch (err) {
       console.error('Direct PDF save failed:', err);
-      this.callbacks.notify(`Ruajtja në PDF dështoi: ${err.message}`, 'error');
+      if (this.previewingOriginal) this.toggleOriginalPreview();
+      this.el.feedback.textContent = err.code === 'ORIGINAL_FONT_UNAVAILABLE'
+        ? `${err.message} PDF-ja nuk u ndryshua.`
+        : `PDF-ja nuk u ruajt. Ndryshimet mbetën në redaktor. ${err.message}`;
+      this.el.feedback.hidden = false;
+      this.el.feedback.setAttribute('role', 'alert');
+      if (err.code !== 'ORIGINAL_FONT_UNAVAILABLE') this.callbacks.notify(`Ruajtja në PDF dështoi: ${err.message}`, 'error');
     } finally {
       this.el.saveBtn.disabled = false;
       this.el.saveBtn.textContent = 'Ruaj në PDF';

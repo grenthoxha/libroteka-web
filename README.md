@@ -56,21 +56,29 @@ Rekomandohet të krijosh një repository **PRIVAT** veçmas për librat e tu (p.
 - `library/texts/<id>.json` — Teksti i nxjerrë faqe-për-faqe (disa KB), që telefoni Android të mund të kërkojë menjëherë në **të gjithë librat** pa shkarkuar qindra MB PDF.
 - `library/pdfs/<id>.pdf` — Skedari PDF (shkarkohet në telefon vetëm kur hap atë libër dhe ruhet në cache offline).
 
-## Shënimet dhe redaktimi PDF (v45)
+## Shënimet dhe redaktimi PDF (v47)
 
-Shënimet ruhen fillimisht në pajisje. Formulari mbyllet vetëm pasi ruajtja lokale të ketë përfunduar; nëse ruajtja dështon, teksti mbetet në formular për ta riprovuar. Te **Shënimet → Lista → Ndrysho** mund të përditësosh drejtpërdrejt një shënim.
+Shënimet hapen fillimisht si listë e lexueshme, në telefon dhe në kompjuter. Fusha e kërkimit gjen citate dhe komente brenda librit të zgjedhur, edhe pa shkruar ë/ç. **Hap faqen** të çon te referenca; **Ndrysho** hap shënimin. **Fshi** shoqërohet me **Zhbëj** në njoftim, edhe brenda lexuesit. Zhbërja mbetet e disponueshme derisa ta përdorësh ose ta mbyllësh njoftimin; rihapja e aplikacionit e mbyll atë.
 
-Statusi te Shënimet tregon nëse ndryshimet janë lokale, në pritje apo të sinkronizuara. Me sinkronizimin automatik aktiv, dështimet riprovohen dhe ndryshimet e mbetura dërgohen pas rihapjes. Butoni **Sinkronizo tani** punon edhe kur sinkronizimi automatik është çaktivizuar. Ndryshimet bashkohen për secilin shënim; fshirjet ruhen në katalog që një pajisje me të dhëna të vjetra të mos i rikthejë.
+Shënimet ruhen fillimisht në pajisje. Formulari mbyllet vetëm pasi ruajtja lokale të ketë përfunduar; nëse ruajtja dështon, teksti mbetet në formular për ta riprovuar. Butoni **+ Shënim** gjendet drejtpërdrejt te lexuesi; **Mjete** përmban redaktimin PDF dhe mjetet dytësore.
+
+Statusi te Shënimet tregon nëse ndryshimet janë lokale, në pritje apo të sinkronizuara. Me sinkronizimin automatik aktiv, dështimet riprovohen dhe ndryshimet e mbetura dërgohen pas rihapjes. Te **Më shumë** gjenden eksporti PDF dhe **Sinkronizo tani**, i cili punon edhe kur sinkronizimi automatik është çaktivizuar. **Cilësimet** janë të dukshme në navigim; **Pajisjet** hap të njëjtin konfigurim. Ndryshimet bashkohen për secilin shënim; fshirjet ruhen në katalog që një pajisje me të dhëna të vjetra të mos i rikthejë.
 
 Përzgjedhja ruan hapësirat mes fjalëve dhe pjesët me ngjyra ose komente të ndryshme mbeten të ndara. Në redaktimin PDF, **Origjinali (Auto)** ruan fontin e secilës pjesë, përfshirë bold/italic. Nëse fonti origjinal nuk mund të përdoret ose nuk përmban shkronjat e nevojshme, ndryshimi nuk ruhet me një font tjetër pa zgjedhjen tënde: përdor **+ Font** për të instaluar fontin origjinal `.ttf/.otf`, ose zgjidh vetë një font tjetër.
 
+Gjatë theksimit shfaqet teksti që po përzgjidhet. Prekja me dy gishta anulon përzgjedhjen në proces. **Shiko origjinalin / Shiko ndryshimet** krahason faqen me pamjen e redaktuar përpara ruajtjes; problemet me fontin shfaqen pranë redaktorit. **Pamja PDF** e shënimeve ka kontrolle të dukshme zmadhimi për kontrollin dhe printimin.
+
 Kur thekson më vonë vazhdimin ose një pjesë që mbivendoset me të njëjtën fjali, ajo bashkohet me theksimin kryesor dhe ruan komentin ekzistues. Përzgjedhja e një fjale brenda fjalisë së theksuar nuk krijon kopje. Bashkimi ndjek rendin e tekstit, edhe kur fillimin e zgjedh më vonë; nuk shton fjalë që i ke kapërcyer ose fjali të tjera të përfunduara.
+
+Pjesët e vjetra që lidhen me siguri bashkohen automatikisht gjatë ngarkimit të bibliotekës, me kopje lokale për zhbërje. Nuk kërkohet përzgjedhja përsëri e tekstit. Te **Shënimet → Më shumë** mbeten **Bashko pjesët e vjetra** dhe **Zhbëj bashkimin e fundit**. Nëse e zhbën bashkimin, ai libër nuk bashkohet sërish automatikisht; mund ta nisësh vetë nga menuja. Bashkimi ruhet dhe hyn në radhën e sinkronizimit; pjesët e përthithura nuk rikthehen nga një pajisje me të dhëna të vjetra. Teksti i librit verifikon vazhdimësinë; raste të paqarta, fjali që përsëriten dhe komente të ndryshme mbeten të ndara.
+
+Përpara bashkimit ruhet një kopje lokale e pjesëve origjinale. **Zhbëj bashkimin** rikthen pjesët e bashkimit të fundit dhe ruan shënimet e tjera të shtuara më pas. Nëse e ke ndryshuar ose fshirë vetë shënimin e bashkuar, zhbërja automatike ndalet që të mos mbishkruajë punën e re; kopja mbetet në pajisje. Kopja rezervë nuk dërgohet në GitHub.
 
 Për sinkronizimin e ri, përditëso aplikacionin në të dyja pajisjet. Ndryshimi i skedarëve lokalë nuk përditëson vetvetiu një APK të instaluar ose faqen e publikuar; ato duhen rindërtuar/publikuar.
 
 ## Kontrollet e zhvillimit
 
 - `npm test` — provat për ruajtjen logjike, bashkimin e shënimeve, fshirjet, konfliktet dhe kufijtë e fjalëve.
-- `npm install`, pastaj `npm run test:browser` — kërkon Node.js 22+ dhe Google Chrome. Provon aplikacionin me PDF të krijuar për testim, ruajtjen/rihapjen, dështimin e ruajtjes, redaktimin pa kopje, eksportin PDF, fontet origjinale pas ruajtjes, pamjen mobile dhe rihapjen plotësisht offline. GitHub simulohet lokalisht për dy pajisje dhe lidhjet e jashtme bllokohen.
+- `npm install`, pastaj `npm run test:browser` — kërkon Node.js 22+ dhe Google Chrome. Provon aplikacionin me PDF të krijuar për testim, ruajtjen/rihapjen, dështimin e ruajtjes, redaktimin pa kopje, eksportin PDF, fontet origjinale pas ruajtjes, krahasimin me origjinalin, kërkimin e shënimeve, zhbërjen e fshirjes në të dyja pamjet dhe rihapjen plotësisht offline. Provohen edhe mbajtja/rrëshqitja me prekje dhe anulimi me dy gishta në një telefon të simuluar. GitHub simulohet lokalisht për dy pajisje dhe lidhjet e jashtme bllokohen. Këto prova nuk zëvendësojnë kontrollin në një pajisje fizike Android.
 
 Pamjet dhe PDF-të e provës ruhen te `tests/artifacts/` dhe nuk publikohen me aplikacionin.

@@ -555,9 +555,9 @@ function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
         best = h;
       }
     }
-    return best;
+    return { ...best, ambiguous: true };
   }
-  return hits[0];
+  return { ...hits[0], ambiguous: true };
 }
 
 function getRectsGeometry(rectsFrac) {
@@ -692,7 +692,7 @@ function combineNotesText(noteA, noteB) {
  * continuous sentence or passage in the book so they never show up chopped into pieces.
  */
 export function coalesceContinuousHighlights(highlights, pagesText = [], options = {}) {
-  const { requireSameColor = true } = options;
+  const { requireSameColor = true, requirePageText = false } = options;
   if (!Array.isArray(highlights) || !highlights.length) return [];
 
   const pageTextMap = new Map();
@@ -721,7 +721,8 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
 
     const items = byPage.get(pNum).map((h) => {
       const cleanQ = cleanContinuousQuoteText(h.quote || '');
-      const span = cleanQ && pageIdx ? findBestPageTextSpan(cleanQ, rawPageText, pageIdx, h.rectsFrac) : null;
+      const match = cleanQ && pageIdx ? findBestPageTextSpan(cleanQ, rawPageText, pageIdx, h.rectsFrac) : null;
+      const span = requirePageText && match?.ambiguous ? null : match;
       const geom = getRectsGeometry(h.rectsFrac);
       return {
         ...h,
@@ -825,7 +826,7 @@ export function coalesceContinuousHighlights(highlights, pagesText = [], options
             }
           }
         }
-      } else if (!rawPageText && prev._geom && cur._geom && !fontMismatch) {
+      } else if (!requirePageText && !rawPageText && prev._geom && cur._geom && !fontMismatch) {
         // Check B: Geometric adjacency fallback (same line or immediately next line)
         const a = prev._geom.last;
         const b = cur._geom.first;

@@ -10,21 +10,22 @@
  *  - Fullscreen Reader Pro, Split-Screen, Flashcards, Quote Cards & GitHub DB Sync
  */
 
-import { storage } from './storage.js?v=44';
+import { storage } from './storage.js?v=47';
 import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=44';
-import { GitHubDatabase } from './github-db.js?v=44';
+import { GitHubDatabase } from './github-db.js?v=47';
 import {
   searchAllBooks,
   escapeHtml,
+  normalizeWithMap,
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=45';
+import { BookReader } from './reader.js?v=47';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
   coalesceContinuousHighlights,
-} from './reader-extras.js?v=45';
+} from './reader-extras.js?v=47';
 import { FlashcardsManager } from './flashcards.js';
 import { QuoteCardStudio } from './quote-card.js';
 import { SplitComparisonReader } from './split-reader.js';
@@ -91,6 +92,12 @@ const el = {
   notesViewDownloadPdfBtn: document.getElementById('notesViewDownloadPdfBtn'),
   notesViewOpenBookBtn: document.getElementById('notesViewOpenBookBtn'),
   notesViewSyncBtn: document.getElementById('notesViewSyncBtn'),
+  notesViewRepairBtn: document.getElementById('notesViewRepairBtn'),
+  notesViewUndoRepairBtn: document.getElementById('notesViewUndoRepairBtn'),
+  notesActionsMenu: document.getElementById('notesActionsMenu'),
+  notesViewFilterInput: document.getElementById('notesViewFilterInput'),
+  notesPdfControls: document.getElementById('notesPdfControls'),
+  notesPdfZoomReset: document.getElementById('notesPdfZoomReset'),
   notesViewToolbar: document.getElementById('notesViewToolbar'),
   notesViewTabPdf: document.getElementById('notesViewTabPdf'),
   notesViewTabList: document.getElementById('notesViewTabList'),
@@ -217,19 +224,46 @@ const el = {
 // Utilities & Notifications
 // ============================================================================
 
-function notify(message, type = 'info') {
-  // Silence routine bottom popups on edits/highlights/saves; surface only genuine errors.
-  if (type !== 'error') return;
+function notify(message, type = 'info', options = {}) {
+  // Routine saves stay quiet; actions and errors always have visible feedback.
+  const routine = /^(Shënimi u (ruajt|përditësua)|U kthye siç ishte|Theksimi u hoq)/.test(message);
+  if (routine && type !== 'error' && !options.action) return;
+  for (const existing of el.toastContainer.children) {
+    if (!options.action && existing.dataset.message === message && !existing.querySelector('.toast-action')) existing.remove();
+  }
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
-  toast.textContent = message;
+  toast.dataset.message = message;
+  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+  const text = document.createElement('span');
+  text.className = 'toast-message';
+  text.textContent = message;
+  toast.appendChild(text);
+  if (options.action) {
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = 'toast-action';
+    action.textContent = options.actionLabel || 'Zhbëj';
+    action.addEventListener('click', async () => {
+      action.disabled = true;
+      try { await options.action(); toast.remove(); }
+      catch (err) { action.disabled = false; notify(err.message, 'error'); }
+    });
+    toast.appendChild(action);
+  }
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'toast-close';
+  close.setAttribute('aria-label', 'Mbyll njoftimin');
+  close.textContent = '×';
+  close.addEventListener('click', () => toast.remove());
+  toast.appendChild(close);
   el.toastContainer.appendChild(toast);
-  setTimeout(() => {
-    toast.style.opacity = '0';
-    toast.style.transform = 'translateY(8px)';
-    toast.style.transition = 'opacity 0.2s, transform 0.2s';
-    setTimeout(() => toast.remove(), 220);
-  }, 3600);
+  const duration = options.action || type === 'error' ? 0 : 5000;
+  if (duration) setTimeout(() => toast.remove(), duration);
+  // Keep actionable notifications until the user dismisses or uses them.
+  const routineToasts = [...el.toastContainer.children].filter((node) => !node.querySelector('.toast-action') && !node.classList.contains('error'));
+  routineToasts.slice(0, -2).forEach((node) => node.remove());
 }
 
 function formatFileSize(bytes) {
@@ -324,10 +358,12 @@ function updateFlashcardBadge() {
 
 let notesViewState = {
   selectedBookId: null,
-  activeTab: window.innerWidth <= 820 ? 'list' : 'pdf',
+  activeTab: 'list',
   pdfDoc: null,
   renderToken: 0,
   zoom: 1,
+  repairBusy: false,
+  filter: '',
 };
 
 function getSelectedNotesBook() {
@@ -356,6 +392,10 @@ async function renderGlobalNotesView() {
     el.notesViewBookSelect.disabled = true;
     el.notesViewDownloadPdfBtn.disabled = true;
     el.notesViewOpenBookBtn.disabled = true;
+    el.notesViewRepairBtn.disabled = true;
+    el.notesViewUndoRepairBtn.hidden = true;
+    el.notesViewFilterInput.hidden = true;
+    el.notesPdfControls.hidden = true;
     if (el.notesViewToolbar) el.notesViewToolbar.hidden = true;
     el.notesViewPdfStage.hidden = false;
     el.notesViewListStage.hidden = true;
@@ -390,16 +430,22 @@ async function renderGlobalNotesView() {
   el.notesViewBookSelect.value = book.id;
   el.notesViewDownloadPdfBtn.disabled = false;
   el.notesViewOpenBookBtn.disabled = false;
+  el.notesViewRepairBtn.disabled = notesViewState.repairBusy;
+  el.notesViewUndoRepairBtn.hidden = !book.notesRepairBackup;
+  el.notesViewUndoRepairBtn.disabled = notesViewState.repairBusy;
   if (el.notesViewToolbar) el.notesViewToolbar.hidden = false;
   if (el.notesViewCountMeta) {
     const n = coalescedNotes.length;
     el.notesViewCountMeta.textContent = `${n} ${n === 1 ? 'shënim / theksim' : 'shënime / theksime'}`;
   }
   if (el.notesViewTabList) {
-    el.notesViewTabList.textContent = `📝 Lista (${coalescedNotes.length})`;
+    el.notesViewTabList.textContent = `Shënimet (${coalescedNotes.length})`;
   }
 
   const isPdf = notesViewState.activeTab !== 'list';
+  el.notesViewStageWrap.classList.toggle('is-list', !isPdf);
+  el.notesViewFilterInput.hidden = isPdf;
+  el.notesPdfControls.hidden = !isPdf;
   el.notesViewTabPdf?.classList.toggle('active', isPdf);
   el.notesViewTabPdf?.setAttribute('aria-selected', String(isPdf));
   el.notesViewTabList?.classList.toggle('active', !isPdf);
@@ -487,6 +533,7 @@ async function renderGlobalNotesPdfPreview(book) {
     if (token !== notesViewState.renderToken) return;
     stage.innerHTML = '';
     stage.appendChild(frag);
+    setNotesPdfZoom(notesViewState.zoom);
   } catch (err) {
     if (token !== notesViewState.renderToken) return;
     console.error('Global notes PDF preview failed:', err);
@@ -497,25 +544,26 @@ async function renderGlobalNotesPdfPreview(book) {
 function renderGlobalNotesList(book) {
   const stage = el.notesViewListStage;
   if (!stage || !book) return;
-  const notes = coalesceContinuousHighlights(
+  let notes = coalesceContinuousHighlights(
     book.highlights || [],
     state.textsById.get(book.id) || []
   );
+  const query = normalizeWithMap(notesViewState.filter).normalized;
+  if (query) notes = notes.filter((note) => normalizeWithMap(`${note.quote || ''} ${note.note || ''}`).normalized.includes(query));
   const frag = document.createDocumentFragment();
   for (const h of notes) {
     const card = document.createElement('div');
     card.className = 'notes-preview-list-item';
+    card.dataset.noteId = h.id;
     card.innerHTML = `
-      <div class="notes-preview-list-top">
-        <span>Faqja ${h.page || 1}</span>
-        <div class="notes-preview-list-actions">
-          <button type="button" class="btn btn-ghost btn-sm" data-act="jump">Hap te faqja</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-act="edit">Ndrysho</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-act="del" title="Fshi">&times;</button>
-        </div>
-      </div>
+      <div class="notes-preview-list-top"><span>Faqja ${h.page || 1}</span></div>
       ${h.quote ? `<div class="notes-preview-list-quote">${escapeHtml(h.quote)}</div>` : ''}
       ${h.note ? `<div class="notes-preview-list-note">Shënim: ${escapeHtml(h.note)}</div>` : ''}
+      <div class="notes-preview-list-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-act="jump">Hap faqen</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-act="edit">Ndrysho</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-act="del" aria-label="Fshi shënimin">Fshi</button>
+      </div>
     `;
     card.querySelector('[data-act="jump"]').addEventListener('click', () => {
       openBookInReader(book, { page: h.page || 1 });
@@ -525,12 +573,8 @@ function renderGlobalNotesList(book) {
       reader.openNoteModal('', h.id, h);
     });
     card.querySelector('[data-act="del"]').addEventListener('click', async () => {
-      const delIds = new Set(h.mergedIds?.length ? h.mergedIds : [h.id]);
-      const current = state.books.find((item) => item.id === book.id);
-      if (!current) return;
       try {
-        await saveBookHighlights(book.id, (current.highlights || []).filter((item) => !delIds.has(item.id)));
-        notify('Shënimi u fshi në këtë pajisje.');
+        await deleteBookHighlights(book.id, h.mergedIds?.length ? h.mergedIds : [h.id]);
       } catch (err) {
         notify(`Shënimi nuk u fshi: ${err.message}`, 'error');
       }
@@ -538,13 +582,46 @@ function renderGlobalNotesList(book) {
     frag.appendChild(card);
   }
   stage.innerHTML = '';
+  if (!notes.length) {
+    const empty = document.createElement('p');
+    empty.className = 'notes-preview-empty';
+    empty.textContent = 'Nuk u gjetën shënime për këtë kërkim.';
+    frag.appendChild(empty);
+  }
   stage.appendChild(frag);
+}
+
+function setNotesPdfZoom(zoom) {
+  notesViewState.zoom = Math.max(1, Math.min(3, zoom));
+  el.notesPdfZoomReset.textContent = `${Math.round(notesViewState.zoom * 100)}%`;
+  el.notesViewPdfStage.querySelectorAll('.notes-preview-page-sheet').forEach((sheet) => {
+    sheet.style.width = `${Math.round(Number(sheet.dataset.baseWidth) * notesViewState.zoom)}px`;
+  });
 }
 
 function bindGlobalNotesViewEvents() {
   el.notesViewBookSelect?.addEventListener('change', () => {
+    notesViewState.filter = '';
+    el.notesViewFilterInput.value = '';
     notesViewState.selectedBookId = el.notesViewBookSelect.value || null;
     renderGlobalNotesView();
+  });
+  el.notesViewFilterInput.addEventListener('input', () => {
+    notesViewState.filter = el.notesViewFilterInput.value.trim();
+    const book = getSelectedNotesBook();
+    if (book) renderGlobalNotesList(book);
+  });
+  document.getElementById('notesPdfZoomIn').addEventListener('click', () => setNotesPdfZoom(notesViewState.zoom + 0.5));
+  document.getElementById('notesPdfZoomOut').addEventListener('click', () => setNotesPdfZoom(notesViewState.zoom - 0.5));
+  el.notesPdfZoomReset.addEventListener('click', () => setNotesPdfZoom(1));
+  el.notesActionsMenu.addEventListener('click', (event) => {
+    if (event.target.closest('button')) el.notesActionsMenu.open = false;
+  });
+  document.addEventListener('click', (event) => {
+    if (!el.notesActionsMenu.contains(event.target)) el.notesActionsMenu.open = false;
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') el.notesActionsMenu.open = false;
   });
   el.notesViewTabPdf?.addEventListener('click', () => {
     notesViewState.activeTab = 'pdf';
@@ -570,6 +647,8 @@ function bindGlobalNotesViewEvents() {
     if (book) openBookInReader(book, { page: book.lastReadPage || 1 });
   });
   el.notesViewSyncBtn?.addEventListener('click', () => syncWithGitHub({ silent: false }));
+  el.notesViewRepairBtn?.addEventListener('click', () => repairExistingNotes());
+  el.notesViewUndoRepairBtn?.addEventListener('click', () => repairExistingNotes(true));
 
   // Double-tap zoom on the Notes View book page preview too!
   let lastTap = null;
@@ -578,15 +657,47 @@ function bindGlobalNotesViewEvents() {
     const now = Date.now();
     if (lastTap && now - lastTap.t < 290 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 42) {
       lastTap = null;
-      notesViewState.zoom = notesViewState.zoom > 1.15 ? 1 : 1.75;
-      el.notesViewPdfStage.querySelectorAll('.notes-preview-page-sheet').forEach((sheet) => {
-        const baseW = Number(sheet.dataset.baseWidth) || sheet.offsetWidth || 350;
-        sheet.style.width = `${Math.round(baseW * notesViewState.zoom)}px`;
-      });
+      setNotesPdfZoom(notesViewState.zoom > 1.15 ? 1 : 2);
       return;
     }
     lastTap = { x: e.clientX, y: e.clientY, t: now };
   });
+}
+
+async function repairExistingNotes(undo = false) {
+  const book = getSelectedNotesBook();
+  if (!book || notesViewState.repairBusy) return;
+  notesViewState.repairBusy = true;
+  el.notesViewRepairBtn.disabled = true;
+  el.notesViewUndoRepairBtn.disabled = true;
+  try {
+    if (undo) {
+      const saved = await storage.undoBookNotesRepair(book.id);
+      applySavedHighlights(book.id, saved);
+      notify('Bashkimi u zhbë. Shënimet e shtuara më pas mbetën të ruajtura.', 'success');
+      return;
+    }
+    const previous = structuredClone(book.highlights || []);
+    const pages = await getPagesForBook(book);
+    if (!pages.some((page) => page.text?.trim())) {
+      notify('Duhet teksti i librit për t’i lidhur saktë pjesët. Sinkronizo librin ose përdor OCR nëse është skanim.', 'info');
+      return;
+    }
+    const groups = coalesceContinuousHighlights(previous, pages, { requirePageText: true });
+    const count = groups.filter((group) => group.mergedIds?.length > 1).length;
+    if (!count) {
+      notify('Nuk u gjetën pjesë të tjera që mund të bashkohen me siguri.', 'info');
+      return;
+    }
+    const saved = await storage.repairBookHighlights(book.id, groups, previous);
+    applySavedHighlights(book.id, saved);
+    notify(`U bashkuan pjesët në ${count} ${count === 1 ? 'shënim' : 'shënime'}. Kopja e mëparshme u ruajt në pajisje.`, 'success');
+  } catch (err) {
+    notify(`Shënimet nuk u ndryshuan: ${err.message}`, 'error');
+  } finally {
+    notesViewState.repairBusy = false;
+    renderGlobalNotesView();
+  }
 }
 
 // ============================================================================
@@ -656,20 +767,28 @@ async function loadLocalLibrary() {
   const allTexts = await storage.getAllBookTexts();
   state.textsById.clear();
   for (const t of allTexts) state.textsById.set(t.id, t.pages || []);
+  let repaired = false;
+  for (const book of state.books) {
+    if (book.notesRepairReviewed || book.notesRepairBackup || (book.highlights || []).length < 2) continue;
+    const groups = coalesceContinuousHighlights(book.highlights, state.textsById.get(book.id) || [], { requirePageText: true });
+    if (!groups.some((group) => group.mergedIds?.length > 1)) continue;
+    try {
+      Object.assign(book, await storage.repairBookHighlights(book.id, groups, book.highlights));
+      repaired = true;
+    } catch (err) {
+      console.warn('Notes repair deferred:', err.message);
+    }
+  }
   await refreshOfflineSummary();
   renderLibrary();
   populateSearchScopeSelect();
   updateFlashcardBadge();
   flashcardsManager?.renderGlobalView();
   const activeBook = state.books.find((book) => book.id === reader?.book?.id);
-  if (activeBook) {
-    reader.refreshBookMetadata(activeBook);
-    reader.renderNotesDrawer();
-    if (reader.mode === 'text') reader.renderTextMode();
-    else reader.drawPdfHighlights();
-  }
+  if (activeBook) refreshReaderNotes(activeBook);
   updateNotesSyncStatus();
   if (state.currentView === 'notes') renderGlobalNotesView();
+  if (repaired) scheduleCatalogGitHubSync();
 }
 
 function renderContinueReadingHero() {
@@ -1445,35 +1564,67 @@ async function openBookInReader(book, options = {}) {
 
 function notesSyncMessage() {
   const pending = state.books.some((book) => book.notesSyncPending);
-  if (!githubDb.isConfigured()) return 'Shënimet ruhen në këtë pajisje. Lidh GitHub për t’i pasur edhe në pajisjet e tjera.';
-  if (state.isSyncing) return 'Shënimet janë ruajtur në pajisje. Duke sinkronizuar…';
-  if (pending && !state.settings.github.autoSync) return 'Ruajtur në pajisje. Shtyp “Sinkronizo tani” për t’i dërguar në GitHub.';
-  if (pending) return 'Ruajtur në pajisje. Në pritje të sinkronizimit me GitHub.';
-  if (!state.lastSuccessfulSync) return 'Shënimet ruhen në pajisje. Shtyp “Sinkronizo tani” për të kontrolluar GitHub.';
-  return 'Shënimet janë të sinkronizuara me GitHub.';
+  if (!githubDb.isConfigured()) return 'Ruajtur në këtë pajisje';
+  if (state.isSyncing) return 'Ruajtur · duke sinkronizuar…';
+  if (pending && !state.settings.github.autoSync) return 'Ruajtur këtu · sinkronizimi automatik është i ndalur';
+  if (pending && !navigator.onLine) return 'Ruajtur këtu · sinkronizohet kur të kthehet interneti';
+  if (pending) return 'Ruajtur këtu · në pritje të sinkronizimit';
+  if (!state.lastSuccessfulSync) return 'Ruajtur këtu · lidhja ende nuk është kontrolluar';
+  return 'Ruajtur dhe sinkronizuar';
 }
 
 function updateNotesSyncStatus() {
   document.querySelectorAll('[data-notes-sync-status]').forEach((node) => {
     node.textContent = notesSyncMessage();
+    node.dataset.syncState = state.isSyncing ? 'syncing' : state.books.some((book) => book.notesSyncPending) && githubDb.isConfigured() ? 'pending' : 'saved';
   });
 }
 
 async function saveBookHighlights(bookId, highlights) {
   const book = state.books.find((item) => item.id === bookId);
   const saved = await storage.saveBookHighlights(bookId, highlights, (book?.highlights || []).map((note) => note.id));
-  if (book) Object.assign(book, saved);
-  if (reader?.book?.id === bookId) {
-    reader.refreshBookMetadata(book || saved);
-    reader._notesPreviewDirtyPdf = true;
-    reader.renderNotesDrawer();
-    if (reader.mode === 'text') reader.renderTextMode();
-    else reader.drawPdfHighlights();
+  return applySavedHighlights(bookId, saved);
+}
+
+function applySavedHighlights(bookId, saved) {
+  const book = state.books.find((item) => item.id === bookId);
+  if (book) {
+    Object.assign(book, saved);
+    if (!saved.notesRepairBackup) delete book.notesRepairBackup;
   }
+  if (reader?.book?.id === bookId) refreshReaderNotes(book || saved);
   updateFlashcardBadge();
   if (state.currentView === 'notes') renderGlobalNotesView();
   scheduleCatalogGitHubSync('Përditëso shënimet dhe nënvizimet');
   return saved;
+}
+
+function refreshReaderNotes(book) {
+  reader.refreshBookMetadata(book);
+  reader._notesPreviewDirtyPdf = true;
+  reader.renderNotesDrawer();
+  if (reader.mode === 'text') reader.renderTextMode();
+  else reader.drawPdfHighlights();
+  if (reader.el.notesPreviewModal && !reader.el.notesPreviewModal.hidden) {
+    reader.renderNotesPreviewList();
+    if (!reader.el.notesPreviewPdfStage.hidden) reader.renderNotesPreviewPdf();
+  }
+}
+
+async function deleteBookHighlights(bookId, ids) {
+  const { book, removed } = await storage.removeBookHighlights(bookId, ids);
+  applySavedHighlights(bookId, book);
+  if (!removed.length) return;
+  notify(removed.length === 1 ? 'Shënimi u fshi.' : 'Shënimi dhe pjesët e tij u fshinë.', 'info', {
+    actionLabel: 'Zhbëj',
+    action: async () => {
+      const restored = await storage.restoreBookHighlights(bookId, removed);
+      applySavedHighlights(bookId, restored);
+      notify('Shënimi u rikthye.', 'success');
+      const target = [...el.notesViewListStage.querySelectorAll('[data-note-id]')].find((node) => node.dataset.noteId === removed[0].id);
+      target?.querySelector('[data-act="jump"]')?.focus({ preventScroll: true });
+    },
+  });
 }
 
 function scheduleCatalogGitHubSync(message = 'Përditëso katalogun Libroteka', delay = 800) {
@@ -2000,6 +2151,7 @@ async function init() {
       scheduleCatalogGitHubSync('Përditëso faqerojtësit');
     },
     onHighlightsChange: saveBookHighlights,
+    onDeleteHighlights: deleteBookHighlights,
     getNotesSyncStatus: notesSyncMessage,
     onSaveBookTextOcr: async (bookId, updatedPages) => {
       const book = state.books.find((b) => b.id === bookId);

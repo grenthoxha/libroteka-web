@@ -37,8 +37,8 @@ import {
   appendNotesSummaryToBookPdf,
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
-} from './reader-extras.js?v=45';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=44';
+} from './reader-extras.js?v=47';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=47';
 import { mergeMarkerFragments } from './pdf-text-utils.js';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
@@ -586,7 +586,7 @@ export class BookReader {
     // Notes, Preview Modal, Flashcards & Quote Card
     this.el.previewNotesBtn?.addEventListener('click', () => {
       if (!this.book) return;
-      this.openNotesPreviewModal('pdf');
+      this.openNotesPreviewModal('list');
     });
     this.el.closeNotesPreviewBtn?.addEventListener('click', () => this.closeNotesPreviewModal());
     this.el.notesPreviewCloseFooterBtn?.addEventListener('click', () => this.closeNotesPreviewModal());
@@ -1358,6 +1358,7 @@ export class BookReader {
   }
 
   async close() {
+    this.hideMarkerSelectionPreview();
     this.closeNotesPreviewModal();
     if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
     if (this.highlightPenActive) this.toggleHighlightPen(false);
@@ -1391,6 +1392,20 @@ export class BookReader {
   }
 
   // --- Native-App Selection Action Bar & 1-Finger PDF Marker Tool ---
+  showMarkerSelectionPreview(words) {
+    const preview = document.getElementById('readerSelectionPreview');
+    if (!preview || !words?.length) return;
+    const quote = this.joinMarkerWordBoxes(words);
+    preview.textContent = `${words.length} fjalë · ${quote.length > 150 ? quote.slice(0, 147) + '…' : quote}`;
+    preview.style.top = `${Math.max(8, this.el.stage.getBoundingClientRect().top + 8)}px`;
+    preview.hidden = false;
+  }
+
+  hideMarkerSelectionPreview() {
+    const preview = document.getElementById('readerSelectionPreview');
+    if (preview) preview.hidden = true;
+  }
+
   showSelectionBar(text, anchorRect = null, existingHighlightId = null, existingColor = null) {
     if (!text) return;
     this.selectedTextCache = text;
@@ -1720,14 +1735,23 @@ export class BookReader {
         frag.appendChild(d);
       }
       layer.appendChild(frag);
+      this.showMarkerSelectionPreview(this.markerWordBoxes.slice(lo, hi + 1));
     };
 
     let dragging = false;
     let startIdx = -1;
     let curIdx = -1;
+    let dragPointerId = null;
 
     layer.addEventListener('pointerdown', (e) => {
       if (!this.highlightPenActive) return;
+      if (!e.isPrimary) {
+        dragging = false;
+        layer.innerHTML = '';
+        this.hideMarkerSelectionPreview();
+        return;
+      }
+      if (e.button !== 0) return;
       if (!this.markerWordBoxes.length) this.buildMarkerWordBoxes();
       const rect = layer.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -1743,6 +1767,7 @@ export class BookReader {
         // ignore
       }
       dragging = true;
+      dragPointerId = e.pointerId;
       startIdx = hit;
       curIdx = hit;
       this.hideSelectionBar();
@@ -1750,7 +1775,7 @@ export class BookReader {
     });
 
     layer.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
+      if (!dragging || e.pointerId !== dragPointerId) return;
       e.preventDefault();
       const rect = layer.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -1763,7 +1788,8 @@ export class BookReader {
     });
 
     const finishSwipe = async (e) => {
-      if (!dragging) return;
+      if (!dragging || e.pointerId !== dragPointerId) return;
+      this.hideMarkerSelectionPreview();
       dragging = false;
       try {
         layer.releasePointerCapture(e.pointerId);
@@ -1800,6 +1826,7 @@ export class BookReader {
 
     layer.addEventListener('pointerup', finishSwipe);
     layer.addEventListener('pointercancel', () => {
+      this.hideMarkerSelectionPreview();
       dragging = false;
       layer.innerHTML = '';
     });
@@ -1867,6 +1894,7 @@ export class BookReader {
         frag.appendChild(d);
       }
       markerLayer.appendChild(frag);
+      this.showMarkerSelectionPreview(this.markerWordBoxes.slice(lo, hi + 1));
     };
 
     const cancelHold = () => {
@@ -1874,9 +1902,21 @@ export class BookReader {
       holdTimer = null;
     };
 
+    const cancelTouchSelection = () => {
+      cancelHold();
+      activeDrag = false;
+      markerLayer.innerHTML = '';
+      this.hideMarkerSelectionPreview();
+      if (!this.highlightPenActive) markerLayer.hidden = true;
+    };
+
     textLayer.addEventListener(
       'touchstart',
       (e) => {
+        if (e.touches.length !== 1) {
+          cancelTouchSelection();
+          return;
+        }
         if (
           this.mode !== 'pdf' ||
           this.highlightPenActive ||
@@ -1921,7 +1961,7 @@ export class BookReader {
       'touchmove',
       (e) => {
         if (e.touches.length !== 1) {
-          cancelHold();
+          cancelTouchSelection();
           return;
         }
         const t = e.touches[0];
@@ -1942,6 +1982,7 @@ export class BookReader {
 
     const endTouch = async () => {
       cancelHold();
+      this.hideMarkerSelectionPreview();
       if (!activeDrag) return;
       activeDrag = false;
       const lo = Math.min(startIdx, curIdx);
@@ -1961,12 +2002,7 @@ export class BookReader {
     };
 
     textLayer.addEventListener('touchend', endTouch, { passive: true });
-    textLayer.addEventListener('touchcancel', () => {
-      cancelHold();
-      activeDrag = false;
-      markerLayer.innerHTML = '';
-      if (!this.highlightPenActive) markerLayer.hidden = true;
-    });
+    textLayer.addEventListener('touchcancel', cancelTouchSelection);
   }
 
   bindMoreToolsSheet() {
@@ -2744,8 +2780,12 @@ export class BookReader {
     const idSet = new Set((Array.isArray(ids) ? ids : [ids]).filter(Boolean));
     if (!idSet.size) return;
     this.pushHighlightUndoSnapshot();
-    const next = (this.book.highlights || []).filter((h) => !idSet.has(h.id));
-    await this.callbacks.onHighlightsChange(this.book.id, next);
+    try {
+      await this.callbacks.onDeleteHighlights(this.book.id, [...idSet]);
+    } catch (err) {
+      this.callbacks.notify(`Shënimi nuk u fshi: ${err.message}`, 'error');
+      return;
+    }
     this.renderNotesDrawer();
     if (this.mode === 'text') this.renderTextMode();
     else this.drawPdfHighlights();
@@ -3830,7 +3870,7 @@ export class BookReader {
     container.appendChild(frag);
   }
 
-  async openNotesPreviewModal(defaultTab = 'pdf') {
+  async openNotesPreviewModal(defaultTab = 'list') {
     if (!this.book || !this.el.notesPreviewModal) return;
     const notes = coalesceContinuousHighlights(this.book.highlights || [], this.pagesText);
     if (this.el.notesPreviewTitle) {
@@ -4006,7 +4046,7 @@ export class BookReader {
           <div class="notes-preview-list-actions">
             <button type="button" class="btn btn-ghost btn-sm" data-act="jump">Shko te faqja</button>
             <button type="button" class="btn btn-ghost btn-sm" data-act="edit">Ndrysho</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-act="del" title="Fshi">&times;</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-act="del" aria-label="Fshi shënimin">Fshi</button>
           </div>
         </div>
         ${h.quote ? `<div class="notes-preview-list-quote">${escapeHtml(h.quote)}</div>` : ''}
@@ -4133,18 +4173,24 @@ export class BookReader {
     topBar.className = 'notes-drawer-actions';
     topBar.innerHTML = `
       <div class="notes-drawer-row">
-        <button type="button" class="btn btn-primary btn-sm" style="flex:1;justify-content:center;" data-act="preview-pdf">📖 Shiko si duket</button>
-        <button type="button" class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;" data-act="add-note">+ Shënim</button>
-      </div>
-      <div class="notes-drawer-row">
-        <button type="button" class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;" data-act="append-pdf" title="Shton faqet e përmbledhjes së shënimeve në fund të skedarit PDF të këtij libri">📎 Shto në fund të PDF</button>
-        <button type="button" class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;" data-act="export-pdf" title="Shkarkon përmbledhjen e shënimeve vetëm të këtij libri si PDF">📄 Shkarko PDF</button>
+        <button type="button" class="btn btn-primary btn-sm" style="flex:1;justify-content:center;" data-act="add-note">+ Shënim</button>
+        <details class="notes-actions-menu">
+          <summary class="btn btn-secondary btn-sm">⋯ Më shumë</summary>
+          <div class="notes-actions-panel">
+            <button type="button" data-act="preview-pdf">Shiko pamjen PDF</button>
+            <button type="button" data-act="export-pdf">Shkarko shënimet si PDF</button>
+            <button type="button" data-act="append-pdf">Shto shënimet në fund të librit</button>
+          </div>
+        </details>
       </div>
     `;
     topBar.querySelector('[data-act="preview-pdf"]').addEventListener('click', () => this.openNotesPreviewModal('pdf'));
     topBar.querySelector('[data-act="add-note"]').addEventListener('click', () => this.openNoteModal(''));
     topBar.querySelector('[data-act="append-pdf"]').addEventListener('click', () => this.handleAppendNotesToBookPdf());
     topBar.querySelector('[data-act="export-pdf"]').addEventListener('click', () => this.handleExportNotesPdf());
+    topBar.addEventListener('click', (event) => {
+      if (event.target.closest('button')) topBar.querySelector('details').open = false;
+    });
     frag.appendChild(topBar);
 
     if (!notes.length) {
@@ -4166,7 +4212,7 @@ export class BookReader {
             <span>${swatchHtml}Faqja ${h.page || 1}</span>
             <div>
               <button type="button" class="btn-reader-sm" data-act="edit-note">Ndrysho</button>
-              <button type="button" class="reader-tab-close" title="Fshi">&times;</button>
+              <button type="button" class="reader-tab-close" aria-label="Fshi shënimin">Fshi</button>
             </div>
           </div>
           ${h.quote ? `<div class="drawer-item-snippet"><em>"${escapeHtml(h.quote)}"</em></div>` : ''}

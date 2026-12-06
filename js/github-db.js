@@ -8,7 +8,7 @@
  * Uses GitHub Git Data API for atomic multi-file commits and large binary downloads (>1MB).
  */
 
-import { catalogBook, mergeBookRecords } from './notes-sync.js';
+import { catalogBook, mergeBookRecords } from './notes-sync.js?v=47';
 
 const API_BASE = 'https://api.github.com';
 const INDEX_PATH = 'library/index.json';

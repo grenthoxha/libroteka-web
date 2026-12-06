@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/styles.css?v=42" />
+  <link rel="stylesheet" href="./css/styles.css?v=47" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -58,6 +58,9 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M7 10h10"/><path d="M7 14h6"/></svg>
           <span>Kartela Studimi</span>
           <span class="nav-badge" id="navFlashcardCount">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="settings">
+          <span aria-hidden="true">⚙</span><span>Cilësimet</span>
         </button>
       </nav>
 
@@ -244,23 +247,37 @@
           <div class="page-header">
             <div>
               <h1 class="page-title">Shënimet e Librave</h1>
-              <p class="page-subtitle" id="notesViewSubtitle">Shiko të gjitha theksimet dhe pamjen klasike të faqes me referenca poshtë.</p>
+              <p class="page-subtitle" id="notesViewSubtitle">Citatet dhe mendimet e tua, të ruajtura pranë librit.</p>
             </div>
             <div class="page-header-controls">
               <select id="notesViewBookSelect" class="compact-select" aria-label="Zgjidh librin për shënimet"></select>
-              <button type="button" class="btn btn-primary btn-sm" id="notesViewDownloadPdfBtn" disabled>📄 Shkarko PDF</button>
               <button type="button" class="btn btn-secondary btn-sm" id="notesViewOpenBookBtn" disabled>📖 Hap librin</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="notesViewSyncBtn">Sinkronizo tani</button>
+              <details class="notes-actions-menu" id="notesActionsMenu">
+                <summary class="btn btn-secondary btn-sm">⋯ Më shumë</summary>
+                <div class="notes-actions-panel">
+                  <button type="button" id="notesViewDownloadPdfBtn" disabled>Shkarko shënimet si PDF</button>
+                  <button type="button" id="notesViewSyncBtn">Sinkronizo tani</button>
+                  <button type="button" id="notesViewRepairBtn" disabled>Bashko pjesët e vjetra</button>
+                  <button type="button" id="notesViewUndoRepairBtn" hidden>Zhbëj bashkimin e fundit</button>
+                </div>
+              </details>
             </div>
           </div>
 
-          <p class="muted-sm" data-notes-sync-status role="status" aria-live="polite"></p>
+          <div class="notes-storage-status"><p class="muted-sm" data-notes-sync-status role="status" aria-live="polite"></p><button type="button" class="btn btn-ghost btn-sm" data-view="settings">Pajisjet</button></div>
           <div class="notes-view-toolbar" id="notesViewToolbar" hidden>
             <div class="notes-preview-tabs" role="tablist">
-              <button type="button" class="notes-preview-tab active" id="notesViewTabPdf" role="tab" aria-selected="true">📖 Si duket (PDF)</button>
-              <button type="button" class="notes-preview-tab" id="notesViewTabList" role="tab" aria-selected="false">📝 Lista</button>
+              <button type="button" class="notes-preview-tab active" id="notesViewTabList" role="tab" aria-selected="true">Shënimet</button>
+              <button type="button" class="notes-preview-tab" id="notesViewTabPdf" role="tab" aria-selected="false">Pamja PDF</button>
             </div>
             <span class="muted-sm" id="notesViewCountMeta"></span>
+          </div>
+          <input type="search" id="notesViewFilterInput" class="notes-search" placeholder="Kërko në shënimet e këtij libri…" aria-label="Kërko në citatet dhe komentet e librit" autocomplete="off" hidden />
+          <div class="notes-pdf-controls" id="notesPdfControls" hidden>
+            <span>Zmadhimi i faqes</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="notesPdfZoomOut" aria-label="Zvogëlo pamjen PDF">−</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="notesPdfZoomReset" aria-label="Përshtat faqen në ekran">100%</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="notesPdfZoomIn" aria-label="Zmadho pamjen PDF">+</button>
           </div>
 
           <div class="notes-view-stage-wrap" id="notesViewStageWrap">
@@ -297,7 +314,7 @@
           <div class="page-header">
             <div>
               <h1 class="page-title">GitHub Databaza</h1>
-              <p class="page-subtitle">Përdor një repository në GitHub (publik ose privat) për të ruajtur librat, indeksin e kërkimit, kartelat dhe faqen ku ke mbetur.</p>
+              <p class="page-subtitle">Librat dhe shënimet ruhen në këtë pajisje. Lidhe një herë me GitHub që t’i kesh edhe në pajisjet e tjera; mund të përdorësh edhe kodin QR të pajisjes së lidhur.</p>
             </div>
           </div>
 
@@ -434,6 +451,9 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/><path d="M8 7h8"/><path d="M8 11h6"/></svg>
         <span>Shënime</span>
       </button>
+      <button type="button" class="bottom-nav-item" data-view="settings">
+        <span class="settings-nav-icon" aria-hidden="true">⚙</span><span>Cilësimet</span>
+      </button>
     </nav>
   </div>
 
@@ -490,10 +510,10 @@
       <button type="button" class="tool-chip primary-tool-chip" id="readerHighlightPenBtn" title="Thekso fjalë ose fjali duke rrëshqitur gishtin direkt mbi PDF">
         <span>🖍 Thekso</span>
       </button>
-      <button type="button" class="tool-chip primary-tool-chip" id="readerEditTextBtn" title="Edito direkt mbi PDF ose tekstin e faqes">
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerEditTextBtn" title="Edito direkt mbi PDF ose tekstin e faqes">
         <span>✎ Edito</span>
       </button>
-      <button type="button" class="tool-chip primary-tool-chip" id="readerPdfThemeBtn" title="Ndrysho ngjyrën e faqes PDF (Dritë / Sepia / Natë)">
+      <button type="button" class="tool-chip secondary-tool-chip" id="readerPdfThemeBtn" title="Ndrysho ngjyrën e faqes PDF (Dritë / Sepia / Natë)">
         <span>☀ Dritë</span>
       </button>
       <button type="button" class="tool-chip primary-tool-chip" id="readerImmersiveBtn" title="Lexim Fullscreen (100% ekran)">
@@ -502,7 +522,7 @@
       <button type="button" class="tool-chip mobile-more-chip" id="readerMoreToolsBtn" title="Të gjitha mjetet e leximit">
         <span>⋯ Mjete</span>
       </button>
-      <button type="button" class="tool-chip secondary-tool-chip" id="readerAddNoteBtn" title="Shto shënim / nënvizim në këtë faqe">
+      <button type="button" class="tool-chip primary-tool-chip" id="readerAddNoteBtn" title="Shto shënim / nënvizim në këtë faqe">
         <span>+ Shënim</span>
       </button>
       <button type="button" class="tool-chip secondary-tool-chip" id="readerScrollModeBtn" title="Scroll i vazhdueshëm vertikal">
@@ -546,6 +566,7 @@
         <span>Citat</span>
       </button>
     </div>
+    <div id="readerSelectionPreview" class="reader-selection-preview" hidden aria-live="polite"></div>
 
     <!-- In-Book Search Bar (collapsible) -->
     <div class="reader-search-bar" id="readerSearchBar" hidden>
@@ -619,6 +640,7 @@
       </div>
       <div class="pdf-edit-group pdf-edit-actions-group">
         <span class="pdf-edit-badge" id="pdfEditPatchCount">Kliko mbi tekst</span>
+        <button type="button" class="btn-reader-sm" id="pdfEditCompareBtn" aria-pressed="false">Shiko origjinalin</button>
         <button type="button" class="btn-reader-sm" id="pdfEditUndoBtn" disabled title="Zhbëj ndryshimin e fundit">↩ Undo</button>
         <button type="button" class="btn-reader-sm" id="pdfEditDownloadBtn" title="Shkarko skedarin PDF">⬇<span class="hide-on-mobile"> Shkarko PDF</span></button>
         <button type="button" class="btn-reader-sm" id="pdfEditCancelBtn">Anulo</button>
@@ -626,6 +648,7 @@
       </div>
     </div>
 
+    <div class="pdf-edit-feedback" id="pdfEditFeedback" hidden role="status" aria-live="polite"></div>
     <!-- Reader Body (Primary Stage + Optional Split-Screen Pane + Drawer) -->
     <div class="reader-body">
       <div class="reader-stage" id="readerStage">
@@ -835,6 +858,8 @@
           <button type="button" class="btn-reader-sm" id="closeMoreToolsSheetBtn" aria-label="Mbyll">&times;</button>
         </div>
         <div class="sheet-tools-grid">
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerEditTextBtn"><span>✎</span><small>Edito PDF</small></button>
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerPdfThemeBtn"><span>◐</span><small>Tema e faqes</small></button>
           <button type="button" class="sheet-tool-tile" data-proxy-btn="readerAddNoteBtn"><span>📝</span><small>+ Shënim</small></button>
           <button type="button" class="sheet-tool-tile" data-proxy-btn="readerScrollModeBtn"><span>↕</span><small>Scroll</small></button>
           <button type="button" class="sheet-tool-tile" data-proxy-btn="readerAutoCropBtn"><span>✂</span><small>Hiq margjinat</small></button>
@@ -1160,6 +1185,6 @@
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="./js/app.js?v=45"></script>
+  <script type="module" src="./js/app.js?v=47"></script>
 </body>
 </html>

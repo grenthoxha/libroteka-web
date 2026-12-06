@@ -4,7 +4,7 @@
  */
 
 import { BUILTIN_DB_CONFIG } from './runtime-config.js';
-import { applyHighlightChanges, mergeBookRecords } from './notes-sync.js';
+import { applyHighlightChanges, mergeBookRecords, repairHighlightGroups, undoHighlightRepair } from './notes-sync.js?v=47';
 
 const DB_NAME = 'libroteka_db';
 const DB_VERSION = 2;
@@ -156,6 +156,27 @@ export const storage = {
     });
   },
 
+  async removeBookHighlights(id, ids) {
+    const selected = new Set(ids);
+    let removed = [];
+    const book = await updateBook(id, (current) => {
+      if (!current) throw new Error('Libri nuk u gjet në këtë pajisje.');
+      removed = (current.highlights || []).filter((note) => selected.has(note.id));
+      return removed.length ? applyHighlightChanges(current, (current.highlights || []).filter((note) => !selected.has(note.id))) : current;
+    });
+    return { book, removed };
+  },
+
+  async restoreBookHighlights(id, removed) {
+    return updateBook(id, (current) => {
+      if (!current) throw new Error('Libri nuk u gjet në këtë pajisje.');
+      const ids = new Set((current.highlights || []).map((note) => note.id));
+      return applyHighlightChanges(current, [
+        ...(current.highlights || []), ...removed.filter((note) => !ids.has(note.id)),
+      ]);
+    });
+  },
+
   async mergeRemoteBook(remote, acknowledgedRevision = null) {
     return updateBook(remote.id, (local) => {
       const merged = mergeBookRecords(remote, local);
@@ -163,6 +184,20 @@ export const storage = {
         delete merged.notesSyncPending;
       }
       return merged;
+    });
+  },
+
+  async repairBookHighlights(id, groups, expectedHighlights) {
+    return updateBook(id, (book) => {
+      if (!book) throw new Error('Libri nuk u gjet në këtë pajisje.');
+      return repairHighlightGroups(book, groups, expectedHighlights);
+    });
+  },
+
+  async undoBookNotesRepair(id) {
+    return updateBook(id, (book) => {
+      if (!book) throw new Error('Libri nuk u gjet në këtë pajisje.');
+      return undoHighlightRepair(book);
     });
   },
 
