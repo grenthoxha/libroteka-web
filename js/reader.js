@@ -35,7 +35,9 @@ import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
   appendNotesSummaryToBookPdf,
-} from './reader-extras.js?v=37';
+  coalesceContinuousHighlights,
+  cleanContinuousQuoteText,
+} from './reader-extras.js?v=43';
 import { PdfDirectEditor } from './pdf-direct-editor.js?v=41';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
@@ -1603,6 +1605,30 @@ export class BookReader {
     }
   }
 
+  joinMarkerWordBoxes(selectedWords) {
+    if (!Array.isArray(selectedWords) || !selectedWords.length) return '';
+    let out = '';
+    for (let i = 0; i < selectedWords.length; i++) {
+      const w = selectedWords[i];
+      const txt = String(w.text || '').trim();
+      if (!txt) continue;
+      if (!out) {
+        out = txt;
+        continue;
+      }
+      const prev = selectedWords[i - 1];
+      const wrappedLine = prev && w.top > prev.top + Math.min(prev.height, w.height) * 0.45;
+      if (wrappedLine && /[a-zA-ZëçËÇäöüÄÖÜ]-$/.test(out) && /^[a-zëçäöüàèéìòù]/.test(txt)) {
+        out = out.slice(0, -1) + txt;
+      } else if (/^[,.;:!?…»)\]]/.test(txt)) {
+        out += txt;
+      } else {
+        out += ` ${txt}`;
+      }
+    }
+    return cleanContinuousQuoteText(out);
+  }
+
   wordBoxesToRectsFrac(selectedWords) {
     if (!selectedWords?.length || !this.lastViewport) return null;
     const vp = this.lastViewport;
@@ -1762,7 +1788,7 @@ export class BookReader {
       if (lo < 0 || hi < 0 || !this.markerWordBoxes.length) return;
 
       const selectedWords = this.markerWordBoxes.slice(lo, hi + 1);
-      const quote = selectedWords.map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim();
+      const quote = this.joinMarkerWordBoxes(selectedWords);
       if (!quote) return;
       const rectsFrac = this.wordBoxesToRectsFrac(selectedWords);
 
@@ -1773,7 +1799,7 @@ export class BookReader {
 
       const saved = await this.saveHighlightDirect(quote, '', this.markerColor || 'yellow', rectsFrac);
       if (saved) {
-        this.showSelectionBar(quote, null, saved.id, saved.color);
+        this.showSelectionBar(saved.quote || quote, null, saved.id, saved.color);
       } else {
         // If already highlighted with same color, surface its action bar so the user can tap "↩ Kthe" to remove it!
         const hit = this.findOverlappingHighlight(this.currentPage, quote, rectsFrac);
@@ -1936,12 +1962,12 @@ export class BookReader {
       if (lo < 0 || hi < 0 || !this.markerWordBoxes.length) return;
 
       const selectedWords = this.markerWordBoxes.slice(lo, hi + 1);
-      const quote = selectedWords.map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim();
+      const quote = this.joinMarkerWordBoxes(selectedWords);
       if (!quote) return;
       const rectsFrac = this.wordBoxesToRectsFrac(selectedWords);
       const saved = await this.saveHighlightDirect(quote, '', this.markerColor || 'yellow', rectsFrac);
       if (saved) {
-        this.showSelectionBar(quote, null, saved.id, saved.color);
+        this.showSelectionBar(saved.quote || quote, null, saved.id, saved.color);
       }
     };
 
@@ -2584,11 +2610,16 @@ export class BookReader {
 
   async saveHighlightDirect(quote, note, color = 'yellow', rectsFrac = null) {
     if (!this.book) return null;
-    const cleanQuote = (quote || '').trim();
+    const cleanQuote = cleanContinuousQuoteText(quote || '');
     const cleanNote = (note || '').trim();
     const normColor = String(color || 'yellow').trim().toLowerCase();
 
-    // Prevent stacking duplicate highlights of the SAME color over already-highlighted text!
+    const normSimple = (s) =>
+      normalizeWithMap(String(s || ''), true)
+        .normalized.replace(/\s+/g, ' ')
+        .trim();
+
+    // Prevent stacking exact duplicate highlights of the SAME color (while allowing extending/merging!)
     if (cleanQuote || (Array.isArray(rectsFrac) && rectsFrac.length)) {
       const hit = this.findOverlappingHighlight(this.currentPage, cleanQuote, rectsFrac);
       if (hit?.highlight) {
@@ -2596,23 +2627,26 @@ export class BookReader {
         const existColor = String(existing.color || 'yellow').trim().toLowerCase();
 
         if (existColor === normColor) {
-          if (cleanNote && cleanNote !== (existing.note || '').trim()) {
-            this.pushHighlightUndoSnapshot();
-            const next = (this.book.highlights || []).map((h) =>
-              h.id === existing.id ? { ...h, note: cleanNote } : h
-            );
-            this.book.highlights = next;
-            await this.callbacks.onHighlightsChange(this.book.id, next);
-            this.renderNotesDrawer();
-            this.callbacks.notify('Shënimi u shtua te theksimi ekzistues!', 'success');
-            return { ...existing, note: cleanNote };
-          }
-          this.callbacks.notify('Ky tekst është tashmë i theksuar me këtë ngjyrë.', 'info');
-          return null;
-        }
+          const qNewN = normSimple(cleanQuote);
+          const qOldN = normSimple(existing.quote);
+          const isAlreadyContained = Boolean(qNewN && qOldN && (qNewN === qOldN || qOldN.includes(qNewN)));
 
-        // Same / strongly overlapping text with a DIFFERENT color -> cleanly switch color instead of stacking!
-        if (hit.strongMatch) {
+          if (isAlreadyContained) {
+            if (cleanNote && cleanNote !== (existing.note || '').trim()) {
+              this.pushHighlightUndoSnapshot();
+              const next = (this.book.highlights || []).map((h) =>
+                h.id === existing.id ? { ...h, note: cleanNote } : h
+              );
+              this.book.highlights = next;
+              await this.callbacks.onHighlightsChange(this.book.id, next);
+              this.renderNotesDrawer();
+              return { ...existing, note: cleanNote };
+            }
+            return null;
+          }
+          // Otherwise the user extended an existing highlight -> let continuous-sentence coalescing merge them below!
+        } else if (hit.strongMatch) {
+          // Same / strongly overlapping text with a DIFFERENT color -> cleanly switch color instead of stacking!
           this.pushHighlightUndoSnapshot();
           const next = (this.book.highlights || []).map((h) =>
             h.id === existing.id
@@ -2624,14 +2658,12 @@ export class BookReader {
           this.renderNotesDrawer();
           if (this.mode === 'text') this.renderTextMode();
           else this.drawPdfHighlights();
-          this.callbacks.notify('Ngjyra e theksimit u përditësua!', 'success');
           return { ...existing, color, note: cleanNote || existing.note };
         }
       }
     }
 
-    this.pushHighlightUndoSnapshot();
-    const item = {
+    const candidate = {
       id: `hl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       page: this.currentPage,
       quote: cleanQuote,
@@ -2640,14 +2672,59 @@ export class BookReader {
       rectsFrac: Array.isArray(rectsFrac) && rectsFrac.length ? rectsFrac : undefined,
       createdAt: Date.now(),
     };
-    const next = [item, ...(this.book.highlights || [])];
+
+    // Check if this highlight continues, extends, or bridges existing same-color highlights on this page
+    // into ONE continuous book sentence/passage instead of choppy fragments!
+    if (cleanQuote) {
+      const samePageSameColor = (this.book.highlights || []).filter(
+        (h) =>
+          h.page === this.currentPage &&
+          String(h.color || 'yellow').trim().toLowerCase() === normColor &&
+          Boolean((h.quote || '').trim())
+      );
+      if (samePageSameColor.length) {
+        const curPageEntry = (this.pagesText || []).find((p) => Number(p.page) === this.currentPage);
+        const pageSlice = curPageEntry ? [curPageEntry] : [];
+        const coalesced = coalesceContinuousHighlights([...samePageSameColor, candidate], pageSlice, {
+          requireSameColor: true,
+        });
+        const mergedTarget = coalesced.find(
+          (entry) => Array.isArray(entry.mergedIds) && entry.mergedIds.includes(candidate.id)
+        );
+        if (mergedTarget && mergedTarget.mergedIds.length > 1) {
+          const absorbedIds = new Set(mergedTarget.mergedIds);
+          const keptPrimaryId =
+            mergedTarget.mergedIds.find((id) => id !== candidate.id) || candidate.id;
+          const unifiedItem = {
+            id: keptPrimaryId,
+            page: this.currentPage,
+            quote: mergedTarget.quote,
+            note: mergedTarget.note || '',
+            color,
+            rectsFrac: mergedTarget.rectsFrac,
+            createdAt: mergedTarget.createdAt || Date.now(),
+          };
+          this.pushHighlightUndoSnapshot();
+          const remaining = (this.book.highlights || []).filter((h) => !absorbedIds.has(h.id));
+          const next = [unifiedItem, ...remaining];
+          this.book.highlights = next;
+          await this.callbacks.onHighlightsChange(this.book.id, next);
+          this.renderNotesDrawer();
+          if (this.mode === 'text') this.renderTextMode();
+          else this.drawPdfHighlights();
+          return unifiedItem;
+        }
+      }
+    }
+
+    this.pushHighlightUndoSnapshot();
+    const next = [candidate, ...(this.book.highlights || [])];
     this.book.highlights = next;
     await this.callbacks.onHighlightsChange(this.book.id, next);
     this.renderNotesDrawer();
     if (this.mode === 'text') this.renderTextMode();
     else this.drawPdfHighlights();
-    this.callbacks.notify('Nënvizimi / shënimi u ruajt!', 'success');
-    return item;
+    return candidate;
   }
 
   async updateHighlightColor(id, color) {
@@ -2662,15 +2739,20 @@ export class BookReader {
   }
 
   async deleteHighlight(id) {
+    return this.deleteHighlightsByIds([id]);
+  }
+
+  async deleteHighlightsByIds(ids) {
     if (!this.book) return;
+    const idSet = new Set((Array.isArray(ids) ? ids : [ids]).filter(Boolean));
+    if (!idSet.size) return;
     this.pushHighlightUndoSnapshot();
-    const next = (this.book.highlights || []).filter((h) => h.id !== id);
+    const next = (this.book.highlights || []).filter((h) => !idSet.has(h.id));
     this.book.highlights = next;
     await this.callbacks.onHighlightsChange(this.book.id, next);
     this.renderNotesDrawer();
     if (this.mode === 'text') this.renderTextMode();
     else this.drawPdfHighlights();
-    this.callbacks.notify('Theksimi u hoq — u kthye siç ishte!');
   }
 
   // --- OCR for Scanned PDFs ---
@@ -3754,7 +3836,7 @@ export class BookReader {
 
   async openNotesPreviewModal(defaultTab = 'pdf') {
     if (!this.book || !this.el.notesPreviewModal) return;
-    const notes = this.book.highlights || [];
+    const notes = coalesceContinuousHighlights(this.book.highlights || [], this.pagesText);
     if (this.el.notesPreviewTitle) {
       this.el.notesPreviewTitle.textContent = `Shënimet — ${this.book.title || 'Libër'}`;
     }
@@ -3819,7 +3901,11 @@ export class BookReader {
     const renderToken = (this._notesPreviewRenderToken = (this._notesPreviewRenderToken || 0) + 1);
 
     try {
-      const { bytes, pageCount } = await buildBookSummaryPdfBytes(this.book);
+      const { bytes, pageCount } = await buildBookSummaryPdfBytes(
+        this.book,
+        [595.28, 841.89],
+        this.pagesText
+      );
       if (renderToken !== this._notesPreviewRenderToken || this.el.notesPreviewModal?.hidden) return;
 
       if (this._notesPreviewPdfDoc) {
@@ -3894,9 +3980,7 @@ export class BookReader {
   renderNotesPreviewList() {
     const stage = this.el.notesPreviewListStage;
     if (!stage || !this.book) return;
-    const notes = [...(this.book.highlights || [])].sort(
-      (a, b) => (a.page || 1) - (b.page || 1) || (a.createdAt || 0) - (b.createdAt || 0)
-    );
+    const notes = coalesceContinuousHighlights(this.book.highlights || [], this.pagesText);
 
     if (this.el.notesPreviewMeta) {
       this.el.notesPreviewMeta.textContent = `${notes.length} ${notes.length === 1 ? 'shënim / theksim' : 'shënime / theksime'}`;
@@ -3934,7 +4018,7 @@ export class BookReader {
         this.goToPage(h.page || 1);
       });
       card.querySelector('[data-act="del"]').addEventListener('click', async () => {
-        await this.deleteHighlight(h.id);
+        await this.deleteHighlightsByIds(h.mergedIds?.length ? h.mergedIds : [h.id]);
         this._notesPreviewDirtyPdf = true;
         this.renderNotesPreviewList();
       });
@@ -3953,7 +4037,7 @@ export class BookReader {
     }
     try {
       this.callbacks.notify('Duke gjeneruar përmbledhjen PDF të shënimeve...', 'info');
-      await exportBookNotesToPdf(this.book);
+      await exportBookNotesToPdf(this.book, this.pagesText);
       this.callbacks.notify('Përmbledhja PDF e shënimeve të këtij libri u shkarkua!', 'success');
     } catch (err) {
       console.error('PDF notes export failed:', err);
@@ -3972,7 +4056,7 @@ export class BookReader {
       const rawBuf = await this.callbacks.getPdfBuffer(this.book, () => {});
       if (!rawBuf) throw new Error('Skedari PDF i këtij libri nuk u gjet.');
 
-      const result = await appendNotesSummaryToBookPdf(rawBuf, this.book);
+      const result = await appendNotesSummaryToBookPdf(rawBuf, this.book, this.pagesText);
       this.book.pageCount = result.totalPages;
       this.book.notesSummaryPagesCount = result.addedPagesCount;
 
@@ -4028,7 +4112,7 @@ export class BookReader {
   }
 
   renderNotesDrawer() {
-    const notes = this.book?.highlights || [];
+    const notes = coalesceContinuousHighlights(this.book?.highlights || [], this.pagesText);
     if (this.el.drawerNotesCount) this.el.drawerNotesCount.textContent = String(notes.length);
     const container = this.el.drawerNotesTab;
     if (!container) return;
@@ -4077,7 +4161,7 @@ export class BookReader {
         `;
         card.addEventListener('click', (e) => {
           if (e.target.classList.contains('reader-tab-close')) {
-            this.deleteHighlight(h.id);
+            this.deleteHighlightsByIds(h.mergedIds?.length ? h.mergedIds : [h.id]);
             return;
           }
           this.goToPage(h.page || 1);

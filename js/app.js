@@ -19,8 +19,12 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=41';
-import { buildBookSummaryPdfBytes, exportBookNotesToPdf } from './reader-extras.js?v=37';
+import { BookReader } from './reader.js?v=43';
+import {
+  buildBookSummaryPdfBytes,
+  exportBookNotesToPdf,
+  coalesceContinuousHighlights,
+} from './reader-extras.js?v=43';
 import { FlashcardsManager } from './flashcards.js';
 import { QuoteCardStudio } from './quote-card.js';
 import { SplitComparisonReader } from './split-reader.js';
@@ -210,6 +214,8 @@ const el = {
 // ============================================================================
 
 function notify(message, type = 'info') {
+  // Silence routine bottom popups on edits/highlights/saves; surface only genuine errors.
+  if (type !== 'error') return;
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
   toast.textContent = message;
@@ -301,7 +307,10 @@ function setSyncStatusVisual(status, labelText = '') {
 function updateFlashcardBadge() {
   const count = state.books.reduce((sum, b) => sum + (b.flashcards?.length || 0), 0);
   if (el.navFlashcardCount) el.navFlashcardCount.textContent = String(count);
-  const notesCount = state.books.reduce((sum, b) => sum + (b.highlights?.length || 0), 0);
+  const notesCount = state.books.reduce(
+    (sum, b) => sum + coalesceContinuousHighlights(b.highlights || [], state.textsById.get(b.id) || []).length,
+    0
+  );
   if (el.navNotesCount) el.navNotesCount.textContent = String(notesCount);
 }
 
@@ -352,24 +361,32 @@ async function renderGlobalNotesView() {
 
   el.notesViewBookSelect.disabled = false;
   for (const b of booksWithNotes) {
+    const coalescedCount = coalesceContinuousHighlights(
+      b.highlights || [],
+      state.textsById.get(b.id) || []
+    ).length;
     const opt = document.createElement('option');
     opt.value = b.id;
-    opt.textContent = `${b.title} (${b.highlights.length})`;
+    opt.textContent = `${b.title} (${coalescedCount})`;
     el.notesViewBookSelect.appendChild(opt);
   }
 
   const book = getSelectedNotesBook();
+  const coalescedNotes = coalesceContinuousHighlights(
+    book.highlights || [],
+    state.textsById.get(book.id) || []
+  );
   notesViewState.selectedBookId = book.id;
   el.notesViewBookSelect.value = book.id;
   el.notesViewDownloadPdfBtn.disabled = false;
   el.notesViewOpenBookBtn.disabled = false;
   if (el.notesViewToolbar) el.notesViewToolbar.hidden = false;
   if (el.notesViewCountMeta) {
-    const n = book.highlights.length;
+    const n = coalescedNotes.length;
     el.notesViewCountMeta.textContent = `${n} ${n === 1 ? 'shënim / theksim' : 'shënime / theksime'}`;
   }
   if (el.notesViewTabList) {
-    el.notesViewTabList.textContent = `📝 Lista (${book.highlights.length})`;
+    el.notesViewTabList.textContent = `📝 Lista (${coalescedNotes.length})`;
   }
 
   const isPdf = notesViewState.activeTab !== 'list';
@@ -395,7 +412,11 @@ async function renderGlobalNotesPdfPreview(book) {
   notesViewState.zoom = 1;
 
   try {
-    const { bytes, pageCount } = await buildBookSummaryPdfBytes(book);
+    const { bytes, pageCount } = await buildBookSummaryPdfBytes(
+      book,
+      [595.28, 841.89],
+      state.textsById.get(book.id) || []
+    );
     if (token !== notesViewState.renderToken) return;
     if (notesViewState.pdfDoc) {
       try {
@@ -465,8 +486,9 @@ async function renderGlobalNotesPdfPreview(book) {
 function renderGlobalNotesList(book) {
   const stage = el.notesViewListStage;
   if (!stage || !book) return;
-  const notes = [...(book.highlights || [])].sort(
-    (a, b) => (a.page || 1) - (b.page || 1) || (a.createdAt || 0) - (b.createdAt || 0)
+  const notes = coalesceContinuousHighlights(
+    book.highlights || [],
+    state.textsById.get(book.id) || []
   );
   const frag = document.createDocumentFragment();
   for (const h of notes) {
@@ -487,7 +509,8 @@ function renderGlobalNotesList(book) {
       openBookInReader(book, { page: h.page || 1 });
     });
     card.querySelector('[data-act="del"]').addEventListener('click', async () => {
-      book.highlights = (book.highlights || []).filter((item) => item.id !== h.id);
+      const delIds = new Set(h.mergedIds?.length ? h.mergedIds : [h.id]);
+      book.highlights = (book.highlights || []).filter((item) => !delIds.has(item.id));
       book.updatedAt = Date.now();
       await storage.saveBook(book);
       updateFlashcardBadge();
@@ -522,7 +545,7 @@ function bindGlobalNotesViewEvents() {
     if (!book) return;
     try {
       notify('Duke gjeneruar përmbledhjen PDF të shënimeve...', 'info');
-      await exportBookNotesToPdf(book);
+      await exportBookNotesToPdf(book, state.textsById.get(book.id) || []);
       notify('Përmbledhja PDF e shënimeve u shkarkua!', 'success');
     } catch (err) {
       notify(`Gabim gjatë shkarkimit: ${err.message}`, 'error');

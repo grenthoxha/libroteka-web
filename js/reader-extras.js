@@ -308,7 +308,7 @@ export async function runPdfOcr(pdfDoc, pageNumbers, lang = 'sqi+eng', onProgres
 /**
  * Export a book's Colored Highlights, Notes, Bookmarks & Flashcards to Obsidian-ready Markdown (.md)
  */
-export function exportBookNotesToMarkdown(book) {
+export function exportBookNotesToMarkdown(book, pagesText = []) {
   const lines = [];
   lines.push(`# ${book.title}`);
   if (book.author) lines.push(`**Autori:** ${book.author}`);
@@ -316,7 +316,7 @@ export function exportBookNotesToMarkdown(book) {
   lines.push(`**Faqe:** ${book.pageCount || '?'} • **Eksportuar:** ${new Date().toLocaleDateString('sq-AL')}`);
   lines.push('');
 
-  const highlights = [...(book.highlights || [])].sort((a, b) => (a.page || 1) - (b.page || 1));
+  const highlights = coalesceContinuousHighlights(book.highlights || [], pagesText);
   if (highlights.length) {
     lines.push('## Nënvizime & Shënime');
     lines.push('');
@@ -466,14 +466,431 @@ function wrapTextLinesPdf(text, font, fontSize, maxWidth) {
   return lines;
 }
 
-async function drawNotesSummaryPagesIntoDoc(pdfLibDoc, PDFLib, fontsBytes, book, pageSize = [595.28, 841.89]) {
-  const rawHighlights = [...(book.highlights || [])].sort(
-    (a, b) => (a.page || 1) - (b.page || 1) || (a.createdAt || 0) - (b.createdAt || 0)
+/* ==========================================================================
+   Smart Continuous-Sentence Highlight Coalescing
+   Detects when highlights on a page belong to one continuous sentence / passage
+   in the book (checking both exact book page text and geometric adjacency) so
+   notes & highlights read as whole sentences instead of choppy fragments.
+   ========================================================================== */
+
+export function cleanContinuousQuoteText(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/([a-zA-ZëçËÇäöüÄÖÜàèéìòù])-\s*\n\s*([a-zëçäöüàèéìòù])/g, '$1$2')
+    .replace(/\s*\n\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([,.;:!?…»)\]])/g, '$1')
+    .replace(/([«(\[])\s+/g, '$1')
+    .trim();
+}
+
+function buildCompactTextIndex(rawText) {
+  const src = String(rawText || '');
+  let compact = '';
+  const map = [];
+  for (let i = 0; i < src.length; i++) {
+    const folded = src[i]
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    for (let j = 0; j < folded.length; j++) {
+      const ch = folded[j];
+      if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+        compact += ch;
+        map.push(i);
+      }
+    }
+  }
+  return { compact, map };
+}
+
+function findBestPageTextSpan(quote, rawPageText, pageIdx, rectsFrac = null) {
+  if (!rawPageText || !pageIdx?.compact) return null;
+  const { compact: qCompact } = buildCompactTextIndex(quote);
+  if (qCompact.length < 2) return null;
+
+  const hits = [];
+  let from = 0;
+  while (from <= pageIdx.compact.length - qCompact.length) {
+    const pos = pageIdx.compact.indexOf(qCompact, from);
+    if (pos === -1) break;
+    const rawStart = pageIdx.map[pos];
+    let rawEnd = pageIdx.map[pos + qCompact.length - 1] + 1;
+    // Include immediately attached trailing punctuation (.,!?;:»”') if present in original quote
+    const trimmedQ = String(quote || '').trim();
+    const trailMatch = trimmedQ.match(/([,.;:!?…»”')\]-]+)$/);
+    if (trailMatch) {
+      const ahead = rawPageText.slice(rawEnd, rawEnd + trailMatch[1].length + 2);
+      const aheadClean = ahead.replace(/\s+/g, '');
+      if (aheadClean.startsWith(trailMatch[1])) {
+        let adv = 0;
+        let matched = 0;
+        while (adv < ahead.length && matched < trailMatch[1].length) {
+          if (!/\s/.test(ahead[adv])) matched++;
+          adv++;
+        }
+        rawEnd += adv;
+      }
+    }
+    hits.push({ rawStart, rawEnd });
+    from = pos + 1;
+    if (hits.length >= 24) break;
+  }
+  if (!hits.length) return null;
+  if (hits.length === 1) return hits[0];
+
+  // Disambiguate repeated words/phrases using vertical page progress from rectsFrac
+  if (Array.isArray(rectsFrac) && rectsFrac.length && rawPageText.length > 0) {
+    const approxY = Math.max(0, Math.min(1, rectsFrac[0].y || 0));
+    let best = hits[0];
+    let bestDiff = Infinity;
+    for (const h of hits) {
+      const relPos = h.rawStart / rawPageText.length;
+      const diff = Math.abs(relPos - approxY);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = h;
+      }
+    }
+    return best;
+  }
+  return hits[0];
+}
+
+function getRectsGeometry(rectsFrac) {
+  if (!Array.isArray(rectsFrac) || !rectsFrac.length) return null;
+  const sorted = [...rectsFrac]
+    .filter((r) => r && Number.isFinite(r.x) && Number.isFinite(r.y) && r.w > 0 && r.h > 0)
+    .sort((a, b) => {
+      const tol = Math.min(a.h, b.h) * 0.45;
+      if (Math.abs(a.y - b.y) > tol) return a.y - b.y;
+      return a.x - b.x;
+    });
+  if (!sorted.length) return null;
+  const avgH = sorted.reduce((s, r) => s + r.h, 0) / sorted.length;
+  return { first: sorted[0], last: sorted[sorted.length - 1], avgH, sorted };
+}
+
+export function mergeRectsFracLists(rectsA, rectsB) {
+  const combined = [...(Array.isArray(rectsA) ? rectsA : []), ...(Array.isArray(rectsB) ? rectsB : [])].filter(
+    (r) => r && Number.isFinite(r.x) && Number.isFinite(r.y) && r.w > 0 && r.h > 0
   );
+  if (!combined.length) return undefined;
+  combined.sort((a, b) => {
+    const tol = Math.min(a.h, b.h) * 0.45;
+    if (Math.abs(a.y - b.y) > tol) return a.y - b.y;
+    return a.x - b.x;
+  });
+  const merged = [];
+  for (const r of combined) {
+    const prev = merged[merged.length - 1];
+    const sameLine =
+      prev &&
+      Math.abs(prev.y - r.y) <= Math.min(prev.h, r.h) * 0.45 &&
+      r.x <= prev.x + prev.w + Math.max(prev.h, r.h) * 0.65 &&
+      r.x >= prev.x - 0.005;
+    if (sameLine) {
+      const right = Math.max(prev.x + prev.w, r.x + r.w);
+      const bot = Math.max(prev.y + prev.h, r.y + r.h);
+      prev.x = Math.min(prev.x, r.x);
+      prev.y = Math.min(prev.y, r.y);
+      prev.w = Math.round((right - prev.x) * 10000) / 10000;
+      prev.h = Math.round((bot - prev.y) * 10000) / 10000;
+    } else {
+      merged.push({
+        x: Math.round(r.x * 10000) / 10000,
+        y: Math.round(r.y * 10000) / 10000,
+        w: Math.round(r.w * 10000) / 10000,
+        h: Math.round(r.h * 10000) / 10000,
+      });
+    }
+  }
+  return merged;
+}
+
+function joinContinuousQuoteParts(firstText, secondText, pageGap = '') {
+  const a = cleanContinuousQuoteText(firstText);
+  const b = cleanContinuousQuoteText(secondText);
+  if (!a) return b;
+  if (!b) return a;
+
+  // Deduplicate 1-3 overlapping boundary words (e.g. slightly overlapping highlight drags)
+  const wordsA = a.split(' ');
+  const wordsB = b.split(' ');
+  const normW = (w) =>
+    w
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+
+  const maxOverlap = Math.min(4, wordsA.length, wordsB.length);
+  for (let k = maxOverlap; k >= 1; k--) {
+    let matches = true;
+    for (let i = 0; i < k; i++) {
+      const wa = normW(wordsA[wordsA.length - k + i]);
+      const wb = normW(wordsB[i]);
+      if (!wa || wa !== wb) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      const mergedWords = [...wordsA.slice(0, wordsA.length - k), ...wordsB];
+      return cleanContinuousQuoteText(mergedWords.join(' '));
+    }
+  }
+
+  // Word-break hyphen across lines: "psiko-" + "logjike" -> "psikologjike"
+  if (/[a-zA-ZëçËÇäöüÄÖÜ]-$/.test(a) && /^[a-zëçäöüàèéìòù]/.test(b)) {
+    return cleanContinuousQuoteText(a.slice(0, -1) + b);
+  }
+
+  // Attached continuation punctuation
+  if (/^[,.;:!?…»)\]]/.test(b)) {
+    return cleanContinuousQuoteText(a + b);
+  }
+
+  // Preserve short punctuation connector from book text (e.g. ", ", "; ", ": ", " — ")
+  const cleanGap = String(pageGap || '').replace(/\s+/g, ' ').trim();
+  if (cleanGap && !/[a-zA-Z0-9ëçËÇ]/.test(cleanGap) && cleanGap.length <= 4) {
+    if (/^[,.;:!?…]/.test(cleanGap)) {
+      return cleanContinuousQuoteText(`${a}${cleanGap} ${b}`);
+    }
+    return cleanContinuousQuoteText(`${a} ${cleanGap} ${b}`);
+  }
+
+  return cleanContinuousQuoteText(`${a} ${b}`);
+}
+
+function quoteEndsSentence(str) {
+  return /[.!?…]["»”')\]]*\s*$/.test(String(str || '').trim());
+}
+
+function quoteStartsContinuation(str) {
+  return /^[a-zëçäöüàèéìòù,.;:!?…\-–—)\]]/.test(String(str || '').trim());
+}
+
+function isLikelyHeadingText(str) {
+  const s = String(str || '').trim();
+  if (!s || s.length > 75 || /[.!?]$/.test(s)) return false;
+  const letters = s.replace(/[^a-zA-ZëçËÇ]/g, '');
+  return letters.length >= 3 && letters === letters.toUpperCase();
+}
+
+function combineNotesText(noteA, noteB) {
+  const a = String(noteA || '').trim();
+  const b = String(noteB || '').trim();
+  if (!a) return b;
+  if (!b || a.toLowerCase() === b.toLowerCase()) return a;
+  if (a.toLowerCase().includes(b.toLowerCase())) return a;
+  if (b.toLowerCase().includes(a.toLowerCase())) return b;
+  return `${a} — ${b}`;
+}
+
+/**
+ * Coalesce adjacent/overlapping highlights on the same page that belong to the same
+ * continuous sentence or passage in the book so they never show up chopped into pieces.
+ */
+export function coalesceContinuousHighlights(highlights, pagesText = [], options = {}) {
+  const { requireSameColor = false } = options;
+  if (!Array.isArray(highlights) || !highlights.length) return [];
+
+  const pageTextMap = new Map();
+  if (Array.isArray(pagesText)) {
+    for (const p of pagesText) {
+      if (p && Number.isFinite(Number(p.page)) && typeof p.text === 'string') {
+        pageTextMap.set(Number(p.page), p.text);
+      }
+    }
+  }
+
+  const byPage = new Map();
+  for (const h of highlights) {
+    if (!h) continue;
+    const pNum = Number(h.page) || 1;
+    if (!byPage.has(pNum)) byPage.set(pNum, []);
+    byPage.get(pNum).push(h);
+  }
+
+  const pageNums = Array.from(byPage.keys()).sort((a, b) => a - b);
+  const result = [];
+
+  for (const pNum of pageNums) {
+    const rawPageText = pageTextMap.get(pNum) || '';
+    const pageIdx = rawPageText ? buildCompactTextIndex(rawPageText) : null;
+
+    const items = byPage.get(pNum).map((h) => {
+      const cleanQ = cleanContinuousQuoteText(h.quote || '');
+      const span = cleanQ && pageIdx ? findBestPageTextSpan(cleanQ, rawPageText, pageIdx, h.rectsFrac) : null;
+      const geom = getRectsGeometry(h.rectsFrac);
+      return {
+        ...h,
+        page: pNum,
+        quote: cleanQ,
+        note: String(h.note || '').trim(),
+        _span: span,
+        _geom: geom,
+        mergedIds: Array.isArray(h.mergedIds) && h.mergedIds.length ? [...h.mergedIds] : h.id ? [h.id] : [],
+      };
+    });
+
+    // Sort in true reading order on the page (book text offset -> visual rects -> timestamp)
+    items.sort((a, b) => {
+      if (a._span && b._span && a._span.rawStart !== b._span.rawStart) {
+        return a._span.rawStart - b._span.rawStart;
+      }
+      if (a._geom && b._geom) {
+        const lineTol = Math.min(a._geom.avgH, b._geom.avgH) * 0.45;
+        if (Math.abs(a._geom.first.y - b._geom.first.y) > lineTol) {
+          return a._geom.first.y - b._geom.first.y;
+        }
+        if (Math.abs(a._geom.first.x - b._geom.first.x) > 0.004) {
+          return a._geom.first.x - b._geom.first.x;
+        }
+      }
+      return (a.createdAt || 0) - (b.createdAt || 0);
+    });
+
+    const pageMerged = [];
+
+    for (const cur of items) {
+      const prev = pageMerged[pageMerged.length - 1];
+      if (!prev || !prev.quote || !cur.quote) {
+        pageMerged.push(cur);
+        continue;
+      }
+
+      const sameColor =
+        String(prev.color || 'yellow').trim().toLowerCase() ===
+        String(cur.color || 'yellow').trim().toLowerCase();
+
+      if (requireSameColor && !sameColor) {
+        pageMerged.push(cur);
+        continue;
+      }
+
+      // Check exact duplicate quote+note
+      if (prev.quote.toLowerCase() === cur.quote.toLowerCase()) {
+        if (!prev._span || !cur._span || Math.abs(prev._span.rawStart - cur._span.rawStart) <= 8) {
+          prev.note = combineNotesText(prev.note, cur.note);
+          prev.rectsFrac = mergeRectsFracLists(prev.rectsFrac, cur.rectsFrac);
+          prev._geom = getRectsGeometry(prev.rectsFrac);
+          prev.mergedIds = Array.from(new Set([...prev.mergedIds, ...cur.mergedIds]));
+          continue;
+        }
+      }
+
+      let shouldMerge = false;
+      let mergeGap = '';
+      let useExactPageSlice = false;
+
+      // Guard against merging headings or wildly different font sizes
+      let fontMismatch = false;
+      let bigVerticalBreak = false;
+      if (prev._geom && cur._geom) {
+        const a = prev._geom.last;
+        const b = cur._geom.first;
+        const maxH = Math.max(a.h, b.h, 0.008);
+        fontMismatch = Math.abs(a.h - b.h) / maxH > 0.34;
+        const dy = b.y - (a.y + a.h);
+        bigVerticalBreak = dy > maxH * 1.45;
+      }
+
+      const unfinishedSentence = !quoteEndsSentence(prev.quote) || quoteStartsContinuation(cur.quote);
+
+      // Check A: Exact book text continuity (authoritative when both match pageText)
+      if (prev._span && cur._span && !fontMismatch) {
+        const overlapping = cur._span.rawStart <= prev._span.rawEnd;
+        if (overlapping) {
+          shouldMerge = true;
+          useExactPageSlice = true;
+        } else {
+          const gapRaw = rawPageText.slice(prev._span.rawEnd, cur._span.rawStart);
+          const hasParagraphBreak = /\n\s*\n/.test(gapRaw);
+          const gapCompact = gapRaw.replace(/\s+/g, ' ').trim();
+          const gapHasWords = /[a-zA-Z0-9ëçËÇ]/.test(gapCompact);
+
+          if (!hasParagraphBreak && !gapHasWords && gapCompact.length <= 4) {
+            // Directly contiguous in the book's text with ZERO skipped words!
+            if (unfinishedSentence && !isLikelyHeadingText(prev.quote) && !bigVerticalBreak) {
+              shouldMerge = true;
+              mergeGap = gapCompact;
+              useExactPageSlice = true;
+            } else if (sameColor && !bigVerticalBreak && !isLikelyHeadingText(prev.quote)) {
+              shouldMerge = true;
+              mergeGap = gapCompact;
+              useExactPageSlice = true;
+            }
+          }
+        }
+      } else if (prev._geom && cur._geom && !fontMismatch) {
+        // Check B: Geometric adjacency fallback (same line or immediately next line)
+        const a = prev._geom.last;
+        const b = cur._geom.first;
+        const lineH = Math.max(a.h, b.h, 0.012);
+        const sameLine =
+          Math.abs(a.y - b.y) <= lineH * 0.55 &&
+          b.x <= a.x + a.w + lineH * 1.65 &&
+          b.x >= a.x - lineH * 0.4;
+        const dy = b.y - (a.y + a.h);
+        const nextLine = dy >= -lineH * 0.35 && dy <= lineH * 1.15;
+
+        if ((sameLine || nextLine) && !isLikelyHeadingText(prev.quote)) {
+          if (unfinishedSentence || sameColor) {
+            shouldMerge = true;
+          }
+        }
+      }
+
+      if (shouldMerge) {
+        if (useExactPageSlice && prev._span && cur._span) {
+          const sliceStart = Math.min(prev._span.rawStart, cur._span.rawStart);
+          const sliceEnd = Math.max(prev._span.rawEnd, cur._span.rawEnd);
+          const sliced = cleanContinuousQuoteText(rawPageText.slice(sliceStart, sliceEnd));
+          prev.quote = sliced || joinContinuousQuoteParts(prev.quote, cur.quote, mergeGap);
+          prev._span = { rawStart: sliceStart, rawEnd: sliceEnd };
+        } else {
+          prev.quote = joinContinuousQuoteParts(prev.quote, cur.quote, mergeGap);
+          if (prev._span && cur._span) {
+            prev._span = {
+              rawStart: Math.min(prev._span.rawStart, cur._span.rawStart),
+              rawEnd: Math.max(prev._span.rawEnd, cur._span.rawEnd),
+            };
+          }
+        }
+        prev.note = combineNotesText(prev.note, cur.note);
+        prev.rectsFrac = mergeRectsFracLists(prev.rectsFrac, cur.rectsFrac);
+        prev._geom = getRectsGeometry(prev.rectsFrac);
+        prev.mergedIds = Array.from(new Set([...prev.mergedIds, ...cur.mergedIds]));
+        prev.createdAt = Math.min(prev.createdAt || Date.now(), cur.createdAt || Date.now());
+      } else {
+        pageMerged.push(cur);
+      }
+    }
+
+    for (const item of pageMerged) {
+      const { _span, _geom, ...cleanItem } = item;
+      result.push(cleanItem);
+    }
+  }
+
+  return result;
+}
+
+async function drawNotesSummaryPagesIntoDoc(
+  pdfLibDoc,
+  PDFLib,
+  fontsBytes,
+  book,
+  pageSize = [595.28, 841.89],
+  pagesText = []
+) {
+  const coalesced = coalesceContinuousHighlights(book.highlights || [], pagesText);
   // Deduplicate identical quote+page entries so the book summary stays spotless
   const seen = new Set();
   const highlights = [];
-  for (const h of rawHighlights) {
+  for (const h of coalesced) {
     const key = `${h.page || 1}::${(h.quote || '').replace(/\s+/g, ' ').trim().toLowerCase()}::${(h.note || '').trim().toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -726,12 +1143,12 @@ async function drawNotesSummaryPagesIntoDoc(pdfLibDoc, PDFLib, fontsBytes, book,
  * Build raw PDF bytes for ONLY this book's classic printed-book notes & highlights summary.
  * Reused for both live in-app PDF.js canvas preview and direct file download!
  */
-export async function buildBookSummaryPdfBytes(book, pageSize = [595.28, 841.89]) {
+export async function buildBookSummaryPdfBytes(book, pageSize = [595.28, 841.89], pagesText = []) {
   const { PDFLib, fontkit, fonts } = await ensureSummaryPdfDeps();
   const doc = await PDFLib.PDFDocument.create();
   if (fontkit) doc.registerFontkit(fontkit);
 
-  const pageCount = await drawNotesSummaryPagesIntoDoc(doc, PDFLib, fonts, book, pageSize);
+  const pageCount = await drawNotesSummaryPagesIntoDoc(doc, PDFLib, fonts, book, pageSize, pagesText);
   const bytes = await doc.save();
   return { bytes, pageCount };
 }
@@ -739,8 +1156,8 @@ export async function buildBookSummaryPdfBytes(book, pageSize = [595.28, 841.89]
 /**
  * Generate & download a standalone PDF containing ONLY this book's highlights & notes.
  */
-export async function exportBookNotesToPdf(book) {
-  const { bytes, pageCount } = await buildBookSummaryPdfBytes(book, [595.28, 841.89]);
+export async function exportBookNotesToPdf(book, pagesText = []) {
+  const { bytes, pageCount } = await buildBookSummaryPdfBytes(book, [595.28, 841.89], pagesText);
 
   const blob = new Blob([bytes], { type: 'application/pdf' });
   const url = URL.createObjectURL(blob);
@@ -764,7 +1181,7 @@ export async function exportBookNotesToPdf(book) {
  * Append ONLY this book's formatted highlights & notes summary pages directly at the END
  * of this book's own PDF binary (cleanly replacing any previously appended summary pages).
  */
-export async function appendNotesSummaryToBookPdf(rawPdfBuffer, book) {
+export async function appendNotesSummaryToBookPdf(rawPdfBuffer, book, pagesText = []) {
   if (!rawPdfBuffer) throw new Error('Skedari PDF i këtij libri nuk u gjet.');
   const { PDFLib, fontkit, fonts } = await ensureSummaryPdfDeps();
   const doc = await PDFLib.PDFDocument.load(new Uint8Array(rawPdfBuffer), {
@@ -790,7 +1207,14 @@ export async function appendNotesSummaryToBookPdf(rawPdfBuffer, book) {
     }
   }
 
-  const addedPagesCount = await drawNotesSummaryPagesIntoDoc(doc, PDFLib, fonts, book, targetSize);
+  const addedPagesCount = await drawNotesSummaryPagesIntoDoc(
+    doc,
+    PDFLib,
+    fonts,
+    book,
+    targetSize,
+    pagesText
+  );
   const modifiedBytes = await doc.save();
 
   return {
