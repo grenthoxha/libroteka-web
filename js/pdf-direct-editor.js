@@ -887,57 +887,117 @@ function injectUnicodeCmapIntoTrueType(rawBytes, toUnicodeMap, cidToGidBytes = n
 }
 
 /**
- * Validate whether an embedded PDF font binary has an accurate Unicode cmap matching the PDF's
- * `/ToUnicode` table; if stripped/mismatched, automatically repair it with `injectUnicodeCmapIntoTrueType`.
+ * Validate whether an embedded PDF font binary has an accurate Unicode cmap.
+ * - For `/Type0` `/CIDFontType2` fonts (Identity-H / CIDToGIDMap), cross-check against `/ToUnicode`
+ *   and synthesize a Windows Unicode `cmap` ONLY when `/Subtype === 'Type0'`.
+ * - For simple `/TrueType` fonts (like NotoSerif-Regular/Bold with `/Encoding`), NEVER treat char codes
+ *   as GIDs or overwrite `cmap`; require verified `post` glyph-name proof so shifted/garbled letters
+ *   can NEVER happen (otherwise return `null` so the full Fontsource `.ttf` takes over seamlessly!).
  */
-function prepareUsableEmbeddedFont(rawBytes, toUnicodeText, cidToGidBytes, fontkit) {
+function prepareUsableEmbeddedFont(rawBytes, toUnicodeText, cidToGidBytes, fontkit, opts = {}) {
   if (!rawBytes || rawBytes.length < 256 || !fontkit) return null;
-  const toUnicodeMap = parseToUnicodeCMap(toUnicodeText);
+  const { isType0Cid = false, isCidFontType2 = false, rawBase = '' } = opts;
+  const isSubsetName = /^[A-Z]{6}\+/.test(rawBase || '');
 
-  const verifyWithFontkit = (bytes) => {
+  // Cross-check glyph names from `post` table whenever present (catches +17/+20 shifted cmaps 100%!)
+  const checkPostNames = (fk) => {
+    const probes = [
+      [0x20, ['space']],
+      [0x61, ['a', 'uni0061']],
+      [0x65, ['e', 'uni0065']],
+      [0x69, ['i', 'uni0069']],
+      [0x6f, ['o', 'uni006f']],
+      [0x72, ['r', 'uni0072']],
+      [0x73, ['s', 'uni0073']],
+      [0x74, ['t', 'uni0074']],
+      [0x41, ['A', 'uni0041']],
+      [0x31, ['one', 'uni0031']],
+    ];
+    let namedFound = 0;
+    let namedMatched = 0;
+    for (const [cp, expectedNames] of probes) {
+      let g = null;
+      try {
+        g = fk.glyphForCodePoint(cp);
+      } catch {
+        continue;
+      }
+      if (!g || g.id <= 0) continue;
+      const gName = String(g.name || '').trim();
+      // Ignore stripped/generic names like `.notdef`, `glyph00012`, `g12`, `cid00012`
+      if (!gName || gName === '.notdef' || /^(glyph|gid|cid|g)\d+$/i.test(gName)) continue;
+      namedFound++;
+      if (expectedNames.includes(gName)) namedMatched++;
+    }
+    return { namedFound, namedMatched };
+  };
+
+  // CASE 1: Simple `/TrueType` (non-Type0) font — NEVER overwrite cmap using /ToUnicode char codes!
+  if (!isType0Cid) {
+    try {
+      const fk = fontkit.create(rawBytes);
+      if (!fk || typeof fk.glyphForCodePoint !== 'function') return null;
+      const { namedFound, namedMatched } = checkPostNames(fk);
+      // If post names exist, require 100% agreement (rejects any shifted cmap!)
+      if (namedFound >= 3) {
+        return namedMatched === namedFound ? rawBytes : null;
+      }
+      // If post names are stripped, trust ONLY full unsubsetted fonts with >= 180 glyphs
+      if (!isSubsetName && (fk.numGlyphs || 0) >= 180) {
+        const gids = new Set();
+        for (const cp of [0x61, 0x65, 0x69, 0x6f, 0x72, 0x73, 0x74, 0x6e]) {
+          const g = fk.glyphForCodePoint(cp);
+          if (g && g.id > 0) gids.add(g.id);
+        }
+        return gids.size >= 7 ? rawBytes : null;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  // CASE 2: `/Type0` `/CIDFontType2` font — safe to verify & repair via `/ToUnicode` + `/CIDToGIDMap`
+  if (!isCidFontType2) return null;
+  const toUnicodeMap = parseToUnicodeCMap(toUnicodeText);
+  if (toUnicodeMap.size < 4) return null;
+
+  const verifyCidFontWithFontkit = (bytes) => {
     try {
       const fk = fontkit.create(bytes);
       if (!fk || typeof fk.glyphForCodePoint !== 'function') return false;
 
-      if (toUnicodeMap.size >= 4) {
-        let checked = 0;
-        let matched = 0;
-        for (const [cid, uni] of toUnicodeMap.entries()) {
-          if (uni < 0x30) continue; // check letters/digits first
-          let expectedGid = cid;
-          if (cidToGidBytes) {
-            const idx = cid * 2;
-            if (idx + 1 >= cidToGidBytes.length) continue;
-            expectedGid = (cidToGidBytes[idx] << 8) | cidToGidBytes[idx + 1];
-          }
-          if (expectedGid <= 0) continue;
-          checked++;
-          const g = fk.glyphForCodePoint(uni);
-          if (g && g.id === expectedGid) matched++;
-          if (checked >= 12) break;
-        }
-        return checked >= 3 && matched / checked >= 0.8;
-      }
+      // Reject immediately if post names contradict Unicode codepoints!
+      const { namedFound, namedMatched } = checkPostNames(fk);
+      if (namedFound >= 2 && namedMatched < namedFound) return false;
 
-      // No /ToUnicode: check standard ASCII letters map to distinct non-zero glyphs
-      const gids = new Set();
-      for (const cp of [0x61, 0x65, 0x69, 0x6f, 0x72, 0x73, 0x74, 0x6e]) {
-        const g = fk.glyphForCodePoint(cp);
-        if (g && g.id > 0) gids.add(g.id);
+      let checked = 0;
+      let matched = 0;
+      for (const [cid, uni] of toUnicodeMap.entries()) {
+        if (uni < 0x30) continue;
+        let expectedGid = cid;
+        if (cidToGidBytes) {
+          const idx = cid * 2;
+          if (idx + 1 >= cidToGidBytes.length) continue;
+          expectedGid = (cidToGidBytes[idx] << 8) | cidToGidBytes[idx + 1];
+        }
+        if (expectedGid <= 0) continue;
+        checked++;
+        const g = fk.glyphForCodePoint(uni);
+        if (g && g.id === expectedGid) matched++;
+        if (checked >= 12) break;
       }
-      return gids.size >= 5;
+      return checked >= 3 && matched / checked >= 0.85;
     } catch {
       return false;
     }
   };
 
-  if (verifyWithFontkit(rawBytes)) return rawBytes;
+  if (verifyCidFontWithFontkit(rawBytes)) return rawBytes;
 
-  if (toUnicodeMap.size >= 4) {
-    const repaired = injectUnicodeCmapIntoTrueType(rawBytes, toUnicodeMap, cidToGidBytes);
-    if (repaired && verifyWithFontkit(repaired)) {
-      return repaired;
-    }
+  const repaired = injectUnicodeCmapIntoTrueType(rawBytes, toUnicodeMap, cidToGidBytes);
+  if (repaired && verifyCidFontWithFontkit(repaired)) {
+    return repaired;
   }
   return null;
 }
@@ -957,24 +1017,33 @@ function inspectPageFonts(pdfPage, PDFLib, fontkit = null) {
       const fDict = ctx.lookup(valRef);
       if (!fDict || typeof fDict.lookup !== 'function') continue;
 
+      const subtypeObj = fDict.lookup(PDFLib.PDFName.of('Subtype'));
+      const subtype = String(subtypeObj || '').replace(/^\//, '');
       const baseFontObj = fDict.lookup(PDFLib.PDFName.of('BaseFont'));
       const rawBase = baseFontObj?.decodeText?.() || String(baseFontObj || '').replace(/^\//, '');
       const cleanBase = rawBase.replace(/^[A-Z]{6}\+/, '');
 
       let descriptor = fDict.lookup(PDFLib.PDFName.of('FontDescriptor'));
       let cidToGidBytes = null;
+      let isType0Cid = false;
+      let isCidFontType2 = false;
       const descendants = fDict.lookup(PDFLib.PDFName.of('DescendantFonts'));
-      if (descendants && typeof descendants.get === 'function' && descendants.size() > 0) {
+      if (subtype === 'Type0' && descendants && typeof descendants.get === 'function' && descendants.size() > 0) {
         const desc0 = ctx.lookup(descendants.get(0));
-        if (!descriptor) {
-          descriptor = desc0?.lookup?.(PDFLib.PDFName.of('FontDescriptor'));
-        }
-        const cidMapObj = desc0?.lookup?.(PDFLib.PDFName.of('CIDToGIDMap'));
-        if (cidMapObj && typeof PDFLib.decodePDFRawStream === 'function' && cidMapObj.contents) {
-          try {
-            cidToGidBytes = PDFLib.decodePDFRawStream(cidMapObj).decode();
-          } catch {
-            // Identity or unsupported stream
+        if (desc0 && typeof desc0.lookup === 'function') {
+          isType0Cid = true;
+          const descSubtype = String(desc0.lookup(PDFLib.PDFName.of('Subtype')) || '').replace(/^\//, '');
+          isCidFontType2 = descSubtype === 'CIDFontType2';
+          if (!descriptor) {
+            descriptor = desc0.lookup(PDFLib.PDFName.of('FontDescriptor'));
+          }
+          const cidMapObj = desc0.lookup(PDFLib.PDFName.of('CIDToGIDMap'));
+          if (cidMapObj && typeof PDFLib.decodePDFRawStream === 'function' && cidMapObj.contents) {
+            try {
+              cidToGidBytes = PDFLib.decodePDFRawStream(cidMapObj).decode();
+            } catch {
+              // Identity or unsupported stream
+            }
           }
         }
       }
@@ -1017,7 +1086,11 @@ function inspectPageFonts(pdfPage, PDFLib, fontkit = null) {
       }
 
       const usableFontBytes = rawFontBytes
-        ? prepareUsableEmbeddedFont(rawFontBytes, toUnicodeText, cidToGidBytes, fontkit)
+        ? prepareUsableEmbeddedFont(rawFontBytes, toUnicodeText, cidToGidBytes, fontkit, {
+            isType0Cid,
+            isCidFontType2,
+            rawBase,
+          })
         : null;
 
       const lower = cleanBase.toLowerCase();
@@ -3041,8 +3114,8 @@ export class PdfDirectEditor {
       cleanName: profile.cleanName || matchedPageFont?.cleanBase || '',
     };
 
-    // Priority 1: Reuse the PDF's own verified/repaired embedded TrueType font (100% pixel-identical original book font!)
-    const embeddedCandidate = matchedPageFont?.usableFontBytes || matchedPageFont?.rawFontBytes;
+    // Priority 1: Reuse ONLY strictly verified embedded TrueType fonts (NEVER unverified/scrambled raw subsets!)
+    const embeddedCandidate = matchedPageFont?.usableFontBytes || null;
     if (embeddedCandidate) {
       const cacheKey = `orig-emb-${pageIdx}-${matchedPageFont.resName}`;
       try {

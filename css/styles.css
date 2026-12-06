@@ -4592,3 +4592,260 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
   color: #dc2626;
   font-weight: 600;
 }
+
+/* ==========================================================================
+   V10 Flagship Mobile Polish (<= 680px)
+   - 100% visible PDF Edit Actions (Undo, Download, Anulo, Ruaj në PDF)
+   - Balanced 2-row Marker Bar, Wider Reader Title, Compact Library & Notes
+   ========================================================================== */
+@media (max-width: 680px) {
+  .hide-on-mobile {
+    display: none !important;
+  }
+
+  /* 1. Wider Reader Book Title (55px -> ~145px) */
+  .reader-header {
+    padding: calc(6px + var(--safe-top)) 8px 6px;
+    gap: 4px;
+  }
+
+  .reader-header-left,
+  .reader-header-right {
+    gap: 4px;
+  }
+
+  .reader-header .btn-reader-icon {
+    width: 32px;
+    height: 32px;
+  }
+
+  .reader-header .btn-reader-edit-title {
+    display: none;
+  }
+
+  .reader-header .mode-btn {
+    padding: 4px 8px;
+    font-size: 0.72rem;
+  }
+
+  #readerBookTitle {
+    font-size: 0.9rem;
+  }
+
+  /* 2. PDF Edit Toolbar: Row 1 smoothly scrollable with fade cue; Row 2 100% visible! */
+  .pdf-edit-toolbar {
+    padding: 5px 8px;
+    gap: 5px;
+  }
+
+  .pdf-edit-toolbar .pdf-edit-group:first-child {
+    mask-image: linear-gradient(to right, #000 90%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 90%, transparent 100%);
+    padding-right: 18px;
+  }
+
+  .pdf-edit-toolbar .btn-reader-sm,
+  .pdf-edit-toolbar .reader-font-select,
+  .pdf-edit-toolbar .pdf-edit-size-input {
+    height: 32px;
+    font-size: 0.75rem;
+    padding: 0 8px;
+  }
+
+  .pdf-edit-toolbar .pdf-edit-actions-group {
+    overflow: visible;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding-right: 0;
+  }
+
+  .pdf-edit-toolbar #pdfEditPatchCount {
+    display: none;
+  }
+
+  .pdf-edit-toolbar #pdfEditDownloadBtn {
+    min-width: 34px;
+    padding: 0 8px;
+  }
+
+  .pdf-edit-toolbar #pdfEditSaveBtn {
+    flex: 1;
+    height: 32px;
+    justify-content: center;
+    font-size: 0.78rem;
+    padding: 0 10px;
+  }
+
+  /* 3. Marker Toolbar: Balanced full-width colors on Row 1 + 3 equal buttons on Row 2 */
+  .pdf-marker-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  .pdf-marker-label {
+    display: none;
+  }
+
+  .pdf-marker-toolbar .pdf-marker-group:first-child {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .pdf-marker-toolbar .sel-colors {
+    width: 100%;
+    justify-content: space-between;
+    max-width: 340px;
+  }
+
+  .pdf-marker-toolbar .pdf-marker-group:last-child {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+    gap: 6px;
+  }
+
+  .pdf-marker-toolbar .pdf-marker-group:last-child .btn-reader-sm {
+    width: 100%;
+    height: 32px;
+    justify-content: center;
+    font-size: 0.78rem;
+  }
+
+  /* 4. Library: Compact Continue Card + Above-the-Fold Books + Smooth Shelf Scroll Fade */
+  #view-library .page-header {
+    margin-bottom: 12px;
+    gap: 8px;
+  }
+
+  #view-library .page-title {
+    font-size: 1.35rem;
+  }
+
+  #view-library .page-subtitle {
+    font-size: 0.8rem;
+  }
+
+  .continue-reading-card {
+    padding: 12px;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .continue-left {
+    gap: 10px;
+  }
+
+  .continue-cover {
+    width: 44px;
+    height: 62px;
+  }
+
+  .continue-info h2 {
+    font-size: 0.96rem;
+  }
+
+  .continue-right {
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .stats-mini-grid {
+    gap: 6px;
+  }
+
+  .stat-pill {
+    padding: 5px 8px;
+    min-width: 0;
+  }
+
+  .stat-pill strong {
+    font-size: 0.88rem;
+  }
+
+  .stat-pill span {
+    font-size: 0.66rem;
+  }
+
+  #continueReadBtn {
+    padding: 8px 12px;
+    font-size: 0.8rem;
+    white-space: nowrap;
+  }
+
+  .shelf-pills {
+    margin-bottom: 12px;
+    padding-right: 22px;
+    mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+  }
+
+  .books-grid {
+    gap: 10px;
+  }
+
+  .book-cover-wrap {
+    height: 150px;
+    aspect-ratio: auto;
+  }
+
+  .book-card-body {
+    padding: 9px 10px 10px;
+    gap: 5px;
+  }
+
+  .book-title {
+    font-size: 0.86rem;
+    -webkit-line-clamp: 2;
+  }
+
+  /* 5. Notes View: Compact Header + Full-Width Select & Action Buttons */
+  #view-notes .page-header {
+    margin-bottom: 10px;
+    gap: 8px;
+  }
+
+  #view-notes .page-title {
+    font-size: 1.32rem;
+  }
+
+  #notesViewSubtitle {
+    display: none;
+  }
+
+  #view-notes .page-header-controls {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    width: 100%;
+  }
+
+  #notesViewBookSelect {
+    grid-column: 1 / -1;
+    width: 100%;
+    max-width: 100%;
+    height: 38px;
+  }
+
+  #notesViewDownloadPdfBtn,
+  #notesViewOpenBookBtn {
+    width: 100%;
+    justify-content: center;
+    height: 34px;
+  }
+
+  .notes-view-toolbar {
+    margin-bottom: 10px;
+  }
+
+  .notes-view-stage-wrap {
+    padding: 10px 6px;
+    min-height: 280px;
+  }
+}

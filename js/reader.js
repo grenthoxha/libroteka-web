@@ -36,7 +36,7 @@ import {
   exportBookNotesToPdf,
   appendNotesSummaryToBookPdf,
 } from './reader-extras.js?v=37';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=40';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=41';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
 const PDF_THEME_LABELS = { normal: '☀ Dritë', sepia: '◐ Sepia', dark: '🌙 Natë' };

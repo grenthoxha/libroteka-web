@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/styles.css?v=40" />
+  <link rel="stylesheet" href="./css/styles.css?v=42" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -198,7 +198,7 @@
                 <input
                   type="search"
                   id="globalSearchInput"
-                  placeholder="Shkruaj fjalën ose frazën (p.sh. historia, Shqipëria)..."
+                  placeholder="Kërko fjalë ose fjali në libra..."
                   autocomplete="off"
                 />
                 <div class="search-input-right-tools">
@@ -615,10 +615,10 @@
           <option value="#15803d">Jeshile</option>
         </select>
       </div>
-      <div class="pdf-edit-group">
+      <div class="pdf-edit-group pdf-edit-actions-group">
         <span class="pdf-edit-badge" id="pdfEditPatchCount">Kliko mbi tekst</span>
         <button type="button" class="btn-reader-sm" id="pdfEditUndoBtn" disabled title="Zhbëj ndryshimin e fundit">↩ Undo</button>
-        <button type="button" class="btn-reader-sm" id="pdfEditDownloadBtn" title="Shkarko skedarin PDF">⬇ Shkarko PDF</button>
+        <button type="button" class="btn-reader-sm" id="pdfEditDownloadBtn" title="Shkarko skedarin PDF">⬇<span class="hide-on-mobile"> Shkarko PDF</span></button>
         <button type="button" class="btn-reader-sm" id="pdfEditCancelBtn">Anulo</button>
         <button type="button" class="btn btn-primary btn-sm" id="pdfEditSaveBtn" disabled>Ruaj në PDF</button>
       </div>
@@ -1158,6 +1158,6 @@
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="./js/app.js?v=40"></script>
+  <script type="module" src="./js/app.js?v=41"></script>
 </body>
 </html>
