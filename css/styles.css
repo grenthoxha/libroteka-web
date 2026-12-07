@@ -4941,6 +4941,12 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 #noteModal .modal-card { max-height: calc(var(--visible-height, 100dvh) - 24px); overflow-y: auto; overscroll-behavior: contain; }
 #noteModal .form-actions { position: sticky; bottom: -22px; padding: 12px 0; background: var(--surface); }
 #noteModal textarea { font-size: 16px; line-height: 1.5; }
+.note-draft-row { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+.note-draft-row > span { flex: 1; line-height: 1.5; }
+.note-draft-row > button { flex-shrink: 0; min-height: 44px; }
+#noteModal .note-color-picker { flex-wrap: wrap; gap: 6px; }
+#noteModal .note-color-picker .hl-dot { width: 44px; height: 44px; flex: 0 0 44px; }
+#notesViewTabPdf:disabled { opacity: 0.45; cursor: default; }
 .pdf-edit-mode-menu > summary { display: flex; align-items: center; min-height: 44px; list-style: none; cursor: pointer; }
 .pdf-edit-mode-menu > summary::-webkit-details-marker { display: none; }
 .pdf-edit-mode-options { position: fixed; z-index: 250; padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-lg); }

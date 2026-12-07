@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/styles.css?v=51" />
+  <link rel="stylesheet" href="./css/styles.css?v=52" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -873,6 +873,7 @@
           <button type="button" class="sheet-tool-tile" data-proxy-btn="readerSpreadBtn"><span>📖</span><small>2-Faqe</small></button>
           <button type="button" class="sheet-tool-tile" data-proxy-btn="readerThumbnailsBtn"><span>▦</span><small>Miniatura</small></button>
           <button type="button" class="sheet-tool-tile" data-proxy-btn="readerTtsBtn"><span>🔊</span><small>Dëgjo me zë</small></button>
+          <button type="button" class="sheet-tool-tile" data-proxy-btn="readerTapZonesBtn"><span>☝</span><small>Faqet me prekje</small></button>
         </div>
       </div>
     </div>
@@ -1104,16 +1105,17 @@
 
   <!-- NOTE / HIGHLIGHT MODAL -->
   <div id="noteModal" class="modal-backdrop" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="noteModalTitle">
       <div class="modal-header">
-        <h3>Shto Nënvizim / Shënim</h3>
-        <button type="button" class="btn-reader-sm" id="closeNoteModalBtn">&times;</button>
+        <h3 id="noteModalTitle">Shënimi yt</h3>
+        <button type="button" class="btn-reader-sm" id="closeNoteModalBtn" aria-label="Mbyll dhe mbaj draftin">&times;</button>
       </div>
       <p class="muted-sm" id="noteModalMeta" style="margin-bottom: 12px;"></p>
       <p id="noteFormFeedback" class="form-feedback" role="alert" hidden></p>
+      <div class="note-draft-row"><span id="noteDraftStatus" class="muted-sm" role="status"></span><button type="button" class="btn btn-ghost btn-sm" id="discardNoteDraftBtn" hidden>Fshi draftin</button></div>
       <form id="noteForm" class="settings-form">
         <div class="form-group">
-          <label for="noteQuoteInput">Citati / Teksti (opsional)</label>
+          <label for="noteQuoteInput">Citati nga libri (opsional)</label>
           <textarea id="noteQuoteInput" rows="2" placeholder="Fjalia e nënvizuar nga faqja..."></textarea>
         </div>
         <div class="form-group">
@@ -1136,7 +1138,7 @@
         </div>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Ruaj shënimin</button>
-          <button type="button" class="btn btn-ghost" id="cancelNoteModalBtn">Anulo</button>
+          <button type="button" class="btn btn-ghost" id="cancelNoteModalBtn">Mbyll</button>
         </div>
       </form>
     </div>
@@ -1194,6 +1196,6 @@
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="./js/app.js?v=51"></script>
+  <script type="module" src="./js/app.js?v=52"></script>
 </body>
 </html>

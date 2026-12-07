@@ -25,7 +25,7 @@ const DEFAULT_SETTINGS = {
   readerFontSize: 18,
   readerFontFamily: 'serif', // 'serif' | 'sans' | 'mono'
   bionicReading: false,
-  tapZonesEnabled: true,
+  tapZonesEnabled: false,
   diacriticInsensitive: true,
   fuzzySearch: true,
 };
@@ -121,6 +121,7 @@ export const storage = {
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
+        tapZonesEnabled: parsed.tapZonesPreferenceSet === true && parsed.tapZonesEnabled === true,
         github: mergedGh,
       };
     } catch {
@@ -130,6 +131,19 @@ export const storage = {
 
   saveSettings(settings) {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  },
+
+  getNoteDraft(key) {
+    try { return JSON.parse(localStorage.getItem(`libroteka_note_draft:${key}`) || 'null'); }
+    catch { return null; }
+  },
+
+  saveNoteDraft(key, draft) {
+    localStorage.setItem(`libroteka_note_draft:${key}`, JSON.stringify({ ...draft, updatedAt: Date.now() }));
+  },
+
+  clearNoteDraft(key) {
+    localStorage.removeItem(`libroteka_note_draft:${key}`);
   },
 
   // --- Books Catalog ---

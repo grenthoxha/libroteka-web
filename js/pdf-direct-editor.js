@@ -20,7 +20,7 @@
  */
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
-import { storage } from './storage.js?v=51';
+import { storage } from './storage.js?v=52';
 import { fragmentSeparator, findOriginalPageFont } from './pdf-text-utils.js?v=51';
 
 const BUILTIN_FONTS = {
@@ -2155,6 +2155,7 @@ export class PdfDirectEditor {
 
   updateBadge() {
     const cnt = this.getChangedCount();
+    this.el.cancelBtn.textContent = cnt > 0 ? 'Hidh ndryshimet' : 'Mbyll';
     if (this.el.patchCount) {
       if (cnt > 0) {
         this.el.patchCount.textContent = `${cnt} ndryshim${cnt === 1 ? '' : 'e'}`;
@@ -2171,6 +2172,11 @@ export class PdfDirectEditor {
   }
 
   bindEvents() {
+    window.addEventListener('beforeunload', (event) => {
+      if (this.active && this.getChangedCount() && !this.applyingSavedPdf) {
+        event.preventDefault(); event.returnValue = '';
+      }
+    });
     this.el.toolbar.querySelector('.pdf-edit-mode-options').addEventListener('click', (event) => {
       if (event.target.closest('button')) this.el.toolbar.querySelector('details').open = false;
     });
@@ -3559,6 +3565,7 @@ export class PdfDirectEditor {
       }
 
       const modifiedBytes = await pdfLibDoc.save();
+      this.applyingSavedPdf = true;
       await this.callbacks.onApplyModifiedPdf(modifiedBytes.buffer, ctx.pageNum, appliedPatchesForIndex);
       this.close();
       this.callbacks.notify(
@@ -3575,6 +3582,7 @@ export class PdfDirectEditor {
       this.el.feedback.setAttribute('role', 'alert');
       if (err.code !== 'ORIGINAL_FONT_UNAVAILABLE') this.callbacks.notify(`Ruajtja në PDF dështoi: ${err.message}`, 'error');
     } finally {
+      this.applyingSavedPdf = false;
       this.el.saveBtn.disabled = false;
       this.el.saveBtn.textContent = 'Ruaj në PDF';
     }

@@ -38,8 +38,9 @@ import {
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
 } from './reader-extras.js?v=49';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=51';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=52';
 import { mergeMarkerFragments } from './pdf-text-utils.js';
+import { storage } from './storage.js?v=52';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
 const PDF_THEME_LABELS = { normal: '☀ Dritë', sepia: '◐ Sepia', dark: '🌙 Natë' };
@@ -444,6 +445,7 @@ export class BookReader {
     this.el.tapZonesBtn?.addEventListener('click', () => {
       const settings = this.callbacks.getSettings();
       settings.tapZonesEnabled = settings.tapZonesEnabled === false ? true : false;
+      settings.tapZonesPreferenceSet = true;
       this.callbacks.saveSettings(settings);
       this.el.tapZonesBtn.classList.toggle('active', settings.tapZonesEnabled);
       this.callbacks.notify(
@@ -641,6 +643,37 @@ export class BookReader {
       }
     });
     this.el.noteForm.addEventListener('submit', (e) => this.handleSaveNoteSubmit(e));
+    this.el.noteModal.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation(); this.el.noteModal.hidden = true;
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const controls = [...this.el.noteModal.querySelectorAll('button:not([disabled]),textarea,input')].filter((node) => node.getClientRects().length);
+      const first = controls[0], last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    });
+    this.el.noteQuoteInput.addEventListener('input', () => this.saveCurrentNoteDraft());
+    this.el.noteCommentInput.addEventListener('input', () => this.saveCurrentNoteDraft());
+    this.el.noteModal.querySelectorAll('[data-note-color]').forEach((dot) => dot.addEventListener('click', () => this.saveCurrentNoteDraft()));
+    this.el.noteCustomColor?.addEventListener('input', () => this.saveCurrentNoteDraft());
+    document.getElementById('discardNoteDraftBtn').addEventListener('click', () => {
+      if (!this.noteDraftKey) return;
+      storage.clearNoteDraft(this.noteDraftKey);
+      this.el.noteQuoteInput.value = this.noteDraftInitial.quote;
+      this.el.noteCommentInput.value = this.noteDraftInitial.note;
+      this.activeNoteColor = this.noteDraftInitial.color;
+      this.noteDraftRects = this.noteDraftInitialRects;
+      this.el.noteModal.querySelectorAll('[data-note-color]').forEach((dot) => dot.classList.toggle('active', dot.dataset.noteColor === this.activeNoteColor));
+      const isCustom = /^#[0-9a-f]{6}$/i.test(this.activeNoteColor || '');
+      this.el.noteCustomColorWrap?.classList.toggle('active', isCustom);
+      if (isCustom && this.el.noteCustomColor) this.el.noteCustomColor.value = this.activeNoteColor;
+      if (this.el.noteCustomColorWrap) this.el.noteCustomColorWrap.style.background = isCustom ? this.activeNoteColor : '';
+      document.getElementById('noteDraftStatus').textContent = 'Drafti u hoq. Shënimi i ruajtur nuk u ndryshua.';
+      document.getElementById('discardNoteDraftBtn').hidden = true;
+      document.getElementById('noteFormFeedback').hidden = true;
+    });
 
     // 1-Finger Native-Style PDF Marker / Highlighter wiring (ZERO Android OS Copy/Share overlap!)
     this.el.highlightPenBtn?.addEventListener('click', () => this.toggleHighlightPen());
@@ -969,6 +1002,8 @@ export class BookReader {
       }
 
       if (e.key === 'Escape') {
+        if (!this.el.noteModal.hidden) { this.el.noteModal.hidden = true; return; }
+        if (this.guardPdfEdits()) return;
         if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
         else if (this.isEditingPage) this.exitPageEditMode();
         else if (this.immersive) this.setImmersive(false);
@@ -1124,6 +1159,7 @@ export class BookReader {
 
   // --- Continuous Vertical Scroll Mode ---
   toggleScrollMode() {
+    if (this.guardPdfEdits()) return;
     if (!this.pdfDoc) {
       this.callbacks.notify('Scroll i vazhdueshëm kërkon skedarin PDF.', 'info');
       return;
@@ -1227,7 +1263,19 @@ export class BookReader {
   }
 
   // --- Open / Close Reader ---
+  guardPdfEdits() {
+    const editor = this.pdfDirectEditor;
+    if (!editor?.active || editor.applyingSavedPdf) return false;
+    if (editor.activeBlockState) editor.syncBlockStateFromDom(editor.activeBlockState, false);
+    if (!editor.getChangedCount()) return false;
+    editor.el.feedback.hidden = false;
+    editor.el.feedback.setAttribute('role', 'alert');
+    editor.el.feedback.textContent = 'Ke ndryshime të paruajtura në PDF. Përdor “Ruaj në PDF” për t’i mbajtur ose “Hidh ndryshimet” për t’i hequr para se të vazhdosh.';
+    return true;
+  }
+
   async open(book, options = {}) {
+    if (this.guardPdfEdits()) return false;
     const { page = null, query = '', pageMatchIdx = 0 } = options;
     const settings = this.callbacks.getSettings();
 
@@ -1359,6 +1407,7 @@ export class BookReader {
   }
 
   async close() {
+    if (this.guardPdfEdits()) return false;
     this.hideMarkerSelectionPreview();
     this.closeNotesPreviewModal();
     if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
@@ -1468,6 +1517,7 @@ export class BookReader {
   }
 
   toggleHighlightPen(forceState = null) {
+    if (this.guardPdfEdits()) return;
     if (!this.book) return;
     const next = forceState === null ? !this.highlightPenActive : Boolean(forceState);
     if (next && this.mode !== 'pdf') {
@@ -2072,6 +2122,7 @@ export class BookReader {
    * Commit a new PDF zoom scale and keep the exact pinched/tapped focal point centered on screen!
    */
   async applyZoomWithFocalPoint(targetScale, clientX, clientY, snapToFit = false) {
+    if (this.guardPdfEdits()) return;
     if (!this.book || this.mode !== 'pdf') return;
     const stage = this.el.stage;
     const stageRect = stage.getBoundingClientRect();
@@ -2364,6 +2415,7 @@ export class BookReader {
       return true;
     }
     if (this.pdfDirectEditor?.active) {
+      if (this.guardPdfEdits()) return true;
       this.pdfDirectEditor.close();
       return true;
     }
@@ -2411,6 +2463,18 @@ export class BookReader {
     this.el.noteQuoteInput.value = (existing?.quote || prefillQuote || '').trim();
     this.el.noteCommentInput.value = existing?.note || '';
     this.activeNoteColor = existing?.color || this.markerColor || 'yellow';
+    this.noteDraftKey = JSON.stringify([this.book.id, existing?.page || this.currentPage, existingHighlightId || 'new']);
+    this.noteDraftInitial = { quote: this.el.noteQuoteInput.value, note: this.el.noteCommentInput.value, color: this.activeNoteColor };
+    this.noteDraftInitialRects = this.noteDraftRects;
+    const draft = storage.getNoteDraft(this.noteDraftKey);
+    if (draft) {
+      this.el.noteQuoteInput.value = draft.quote || '';
+      this.el.noteCommentInput.value = draft.note || '';
+      this.activeNoteColor = draft.color || this.activeNoteColor;
+      this.noteDraftRects = draft.rects || null;
+    }
+    document.getElementById('noteDraftStatus').textContent = draft ? 'U rikthye drafti yt i papërfunduar.' : 'Drafti ruhet në këtë pajisje ndërsa shkruan.';
+    document.getElementById('discardNoteDraftBtn').hidden = !draft;
     this.el.noteModal.querySelectorAll('[data-note-color]').forEach((d) =>
       d.classList.toggle('active', d.dataset.noteColor === this.activeNoteColor)
     );
@@ -2428,6 +2492,20 @@ export class BookReader {
     setTimeout(() => this.el.noteCommentInput.focus(), 50);
   }
 
+  saveCurrentNoteDraft() {
+    if (!this.noteDraftKey || this.el.noteModal.hidden || this.savingNote) return;
+    const draft = { quote: this.el.noteQuoteInput.value, note: this.el.noteCommentInput.value, color: this.activeNoteColor };
+    try {
+      const changed = Object.keys(draft).some((key) => draft[key] !== this.noteDraftInitial[key]);
+      if (changed) storage.saveNoteDraft(this.noteDraftKey, { ...draft, rects: this.noteDraftRects });
+      else storage.clearNoteDraft(this.noteDraftKey);
+      document.getElementById('noteDraftStatus').textContent = changed ? 'Drafti u ruajt në këtë pajisje.' : 'Drafti ruhet në këtë pajisje ndërsa shkruan.';
+      document.getElementById('discardNoteDraftBtn').hidden = !changed;
+    } catch {
+      document.getElementById('noteDraftStatus').textContent = 'Drafti nuk u ruajt automatikisht. Përdor “Ruaj shënimin” për ta ruajtur.';
+    }
+  }
+
   async handleSaveNoteSubmit(e) {
     e.preventDefault();
     if (this.savingNote) return;
@@ -2436,7 +2514,7 @@ export class BookReader {
     if (!quote && !note) return;
     this.savingNote = true;
     const button = this.el.noteForm.querySelector('[type="submit"]');
-    if (button) button.disabled = true;
+    if (button) { button.disabled = true; button.textContent = 'Duke ruajtur…'; }
     try {
       if (this.editingHighlightId && this.book) {
         const targetId = this.editingHighlightId;
@@ -2456,6 +2534,7 @@ export class BookReader {
         this.callbacks.notify('Shënimi u ruajt në këtë pajisje.', 'success');
       }
       this.editingHighlightId = null;
+      try { storage.clearNoteDraft(this.noteDraftKey); } catch { /* Saved note remains durable. */ }
       this.el.noteModal.hidden = true;
     } catch (err) {
       const feedback = document.getElementById('noteFormFeedback');
@@ -2465,7 +2544,7 @@ export class BookReader {
       this.callbacks.notify(`Shënimi nuk u ruajt. Teksti yt mbeti këtu: ${err.message}`, 'error');
     } finally {
       this.savingNote = false;
-      if (button) button.disabled = false;
+      if (button) { button.disabled = false; button.textContent = 'Ruaj shënimin'; }
     }
   }
 
@@ -3037,6 +3116,7 @@ export class BookReader {
 
   // --- Auto-Crop, Spread, Thumbnails ---
   toggleAutoCrop() {
+    if (this.guardPdfEdits()) return;
     if (this.mode !== 'pdf') this.setMode('pdf');
     if (this.scrollMode) this.toggleScrollMode();
     this.autoCrop = !this.autoCrop;
@@ -3050,6 +3130,7 @@ export class BookReader {
   }
 
   toggleSpreadMode() {
+    if (this.guardPdfEdits()) return;
     if (this.mode !== 'pdf') this.setMode('pdf');
     if (this.scrollMode) this.toggleScrollMode();
     this.spreadMode = !this.spreadMode;
@@ -3118,6 +3199,7 @@ export class BookReader {
 
   // --- Page Stepping & Navigation ---
   stepPage(delta) {
+    if (this.guardPdfEdits()) return;
     if (!this.book) return;
     if (this.mode === 'pdf' && this.spreadMode && !this.scrollMode) {
       if (delta > 0) {
@@ -3159,6 +3241,7 @@ export class BookReader {
   }
 
   setMode(mode) {
+    if (this.guardPdfEdits()) return;
     if (this.mode === mode) return;
     if (mode === 'pdf' && !this.pdfDoc) {
       this.callbacks.notify('Skedari PDF nuk është i disponueshëm lokalisht.', 'error');
@@ -3219,6 +3302,7 @@ export class BookReader {
 
   // --- Inline Page Text Editor OR Direct-on-PDF Editor ---
   togglePageEditMode() {
+    if (this.guardPdfEdits()) return;
     if (!this.book) return;
     if (this.mode === 'pdf' && this.pdfDoc) {
       if (this.pdfDirectEditor.active) {
@@ -3394,6 +3478,7 @@ export class BookReader {
   }
 
   adjustZoom(delta) {
+    if (this.guardPdfEdits()) return;
     this.zoomMode = 'custom';
     this.scale = Math.max(0.5, Math.min(3.2, Number((this.scale + delta).toFixed(2))));
     if (this.scrollMode) {
@@ -3405,6 +3490,7 @@ export class BookReader {
   }
 
   async goToPage(pageNum, { preserveScroll = false, recordJump = true } = {}) {
+    if (this.guardPdfEdits()) { this.updatePageUi(); return false; }
     if (!this.book) return;
     if (this.isEditingPage) this.exitPageEditMode();
     if (this.pdfDirectEditor?.active) this.pdfDirectEditor.closeInlineInput(false);
@@ -3455,6 +3541,7 @@ export class BookReader {
   }
 
   async renderCurrentPage() {
+    if (this.guardPdfEdits()) return;
     if (!this.book) return;
     const token = ++this.renderToken;
     this.updatePageUi();

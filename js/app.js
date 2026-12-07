@@ -10,8 +10,8 @@
  *  - Fullscreen Reader Pro, Split-Screen, Flashcards, Quote Cards & GitHub DB Sync
  */
 
-import { storage } from './storage.js?v=51';
-import { APP_VERSION } from './app-version.js';
+import { storage } from './storage.js?v=52';
+import { APP_VERSION } from './app-version.js?v=52';
 import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=51';
 import { GitHubDatabase } from './github-db.js?v=51';
 import {
@@ -21,7 +21,7 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=51';
+import { BookReader } from './reader.js?v=52';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
@@ -328,7 +328,7 @@ function updateFlashcardBadge() {
 // ============================================================================
 
 let notesViewState = {
-  selectedBookId: null,
+  selectedBookId: 'all',
   activeTab: 'list',
   pdfDoc: null,
   renderToken: 0,
@@ -338,6 +338,7 @@ let notesViewState = {
 };
 
 function getSelectedNotesBook() {
+  if (notesViewState.selectedBookId === 'all') return null;
   const withNotes = state.books.filter((b) => (b.highlights || []).length > 0);
   if (!withNotes.length) return null;
   return (
@@ -355,7 +356,7 @@ async function renderGlobalNotesView() {
 
   el.notesViewBookSelect.innerHTML = '';
   if (!booksWithNotes.length) {
-    notesViewState.selectedBookId = null;
+    notesViewState.selectedBookId = 'all';
     const opt = document.createElement('option');
     opt.value = '';
     opt.textContent = 'Asnjë libër me shënime ende';
@@ -363,6 +364,7 @@ async function renderGlobalNotesView() {
     el.notesViewBookSelect.disabled = true;
     el.notesViewDownloadPdfBtn.disabled = true;
     el.notesViewOpenBookBtn.disabled = true;
+    el.notesViewOpenBookBtn.hidden = true;
     el.notesViewRepairBtn.disabled = true;
     el.notesViewUndoRepairBtn.hidden = true;
     el.notesViewFilterInput.hidden = true;
@@ -376,11 +378,15 @@ async function renderGlobalNotesView() {
       notesViewState.pdfDoc = null;
     }
     el.notesViewPdfStage.innerHTML =
-      '<div class="notes-preview-empty">Nuk ke ende theksime ose shënime në asnjë libër.<br><br>Hap një libër dhe përdor <strong>🖍 Thekso</strong> mbi tekst — këtu do të shohësh menjëherë faqen e librit me referencat poshtë.</div>';
+      '<div class="notes-preview-empty"><p>Nuk ke ende shënime. Hap një libër, zgjidh një fjali dhe shto mendimin tënd.</p><button type="button" class="btn btn-primary" id="notesOpenLibraryBtn">Hap bibliotekën</button></div>';
+    document.getElementById('notesOpenLibraryBtn').addEventListener('click', () => switchView('library'));
     return;
   }
 
   el.notesViewBookSelect.disabled = false;
+  const allOption = document.createElement('option');
+  allOption.value = 'all'; allOption.textContent = 'Të gjithë librat';
+  el.notesViewBookSelect.appendChild(allOption);
   for (const b of booksWithNotes) {
     const coalescedCount = coalesceContinuousHighlights(
       b.highlights || [],
@@ -393,26 +399,29 @@ async function renderGlobalNotesView() {
   }
 
   const book = getSelectedNotesBook();
-  const coalescedNotes = coalesceContinuousHighlights(
-    book.highlights || [],
-    state.textsById.get(book.id) || []
-  );
-  notesViewState.selectedBookId = book.id;
-  el.notesViewBookSelect.value = book.id;
-  el.notesViewDownloadPdfBtn.disabled = false;
-  el.notesViewOpenBookBtn.disabled = false;
-  el.notesViewRepairBtn.disabled = notesViewState.repairBusy;
-  el.notesViewUndoRepairBtn.hidden = !book.notesRepairBackup;
+  const coalescedNotes = (book ? [book] : booksWithNotes).flatMap((entry) => coalesceContinuousHighlights(entry.highlights || [], state.textsById.get(entry.id) || []));
+  notesViewState.selectedBookId = book?.id || 'all';
+  el.notesViewBookSelect.value = notesViewState.selectedBookId;
+  el.notesViewDownloadPdfBtn.disabled = !book;
+  el.notesViewOpenBookBtn.disabled = !book;
+  el.notesViewOpenBookBtn.hidden = !book;
+  el.notesViewTabPdf.disabled = !book;
+  el.notesViewTabPdf.title = book ? 'Shiko faqet për printim' : 'Zgjidh një libër për pamjen PDF';
+  el.notesViewDownloadPdfBtn.textContent = book ? 'Shkarko shënimet si PDF' : 'Për PDF, zgjidh një libër sipër';
+  el.notesViewRepairBtn.disabled = !book || notesViewState.repairBusy;
+  el.notesViewUndoRepairBtn.hidden = !book?.notesRepairBackup;
   el.notesViewUndoRepairBtn.disabled = notesViewState.repairBusy;
   if (el.notesViewToolbar) el.notesViewToolbar.hidden = false;
   if (el.notesViewCountMeta) {
     const n = coalescedNotes.length;
-    el.notesViewCountMeta.textContent = `${n} ${n === 1 ? 'shënim / theksim' : 'shënime / theksime'}`;
+    el.notesViewCountMeta.textContent = `${n} ${n === 1 ? 'shënim' : 'shënime'}`;
   }
   if (el.notesViewTabList) {
     el.notesViewTabList.textContent = `Shënimet (${coalescedNotes.length})`;
   }
 
+  if (!book) notesViewState.activeTab = 'list';
+  el.notesViewFilterInput.placeholder = book ? 'Kërko në shënimet e këtij libri…' : 'Kërko në të gjitha shënimet…';
   const isPdf = notesViewState.activeTab !== 'list';
   el.notesViewStageWrap.classList.toggle('is-list', !isPdf);
   el.notesViewFilterInput.hidden = isPdf;
@@ -514,20 +523,19 @@ async function renderGlobalNotesPdfPreview(book) {
 
 function renderGlobalNotesList(book) {
   const stage = el.notesViewListStage;
-  if (!stage || !book) return;
-  let notes = coalesceContinuousHighlights(
-    book.highlights || [],
-    state.textsById.get(book.id) || []
-  );
+  if (!stage) return;
+  const books = book ? [book] : state.books.filter((entry) => (entry.highlights || []).length);
+  let notes = books.flatMap((entry) => coalesceContinuousHighlights(entry.highlights || [], state.textsById.get(entry.id) || []).map((note) => ({ ...note, sourceBook: entry })));
   const query = normalizeWithMap(notesViewState.filter).normalized;
-  if (query) notes = notes.filter((note) => normalizeWithMap(`${note.quote || ''} ${note.note || ''}`).normalized.includes(query));
+  if (query) notes = notes.filter((note) => normalizeWithMap(`${note.sourceBook.title} ${note.sourceBook.author || ''} ${note.quote || ''} ${note.note || ''}`).normalized.includes(query));
   const frag = document.createDocumentFragment();
   for (const h of notes) {
+    const noteBook = h.sourceBook;
     const card = document.createElement('div');
     card.className = 'notes-preview-list-item';
     card.dataset.noteId = h.id;
     card.innerHTML = `
-      <div class="notes-preview-list-top"><span>Faqja ${h.page || 1}</span></div>
+      <div class="notes-preview-list-top"><span>${book ? '' : `${escapeHtml(noteBook.title)} · `}Faqja ${h.page || 1}</span></div>
       ${h.quote ? `<div class="notes-preview-list-quote">${escapeHtml(h.quote)}</div>` : ''}
       ${h.note ? `<div class="notes-preview-list-note">Shënim: ${escapeHtml(h.note)}</div>` : ''}
       <div class="notes-preview-list-actions">
@@ -537,15 +545,15 @@ function renderGlobalNotesList(book) {
       </div>
     `;
     card.querySelector('[data-act="jump"]').addEventListener('click', () => {
-      openBookInReader(book, { page: h.page || 1 });
+      openBookInReader(noteBook, { page: h.page || 1 });
     });
     card.querySelector('[data-act="edit"]').addEventListener('click', async () => {
-      await openBookInReader(book, { page: h.page || 1 });
+      if (await openBookInReader(noteBook, { page: h.page || 1 }) === false) return;
       reader.openNoteModal('', h.id, h);
     });
     card.querySelector('[data-act="del"]').addEventListener('click', async () => {
       try {
-        await deleteBookHighlights(book.id, h.mergedIds?.length ? h.mergedIds : [h.id]);
+        await deleteBookHighlights(noteBook.id, h.mergedIds?.length ? h.mergedIds : [h.id]);
       } catch (err) {
         notify(`Shënimi nuk u fshi: ${err.message}`, 'error');
       }
@@ -580,7 +588,7 @@ function bindGlobalNotesViewEvents() {
   el.notesViewFilterInput.addEventListener('input', () => {
     notesViewState.filter = el.notesViewFilterInput.value.trim();
     const book = getSelectedNotesBook();
-    if (book) renderGlobalNotesList(book);
+    renderGlobalNotesList(book);
   });
   document.getElementById('notesPdfZoomIn').addEventListener('click', () => setNotesPdfZoom(notesViewState.zoom + 0.5));
   document.getElementById('notesPdfZoomOut').addEventListener('click', () => setNotesPdfZoom(notesViewState.zoom - 0.5));
@@ -1530,7 +1538,7 @@ function toggleGlobalVoiceSearch() {
 // ============================================================================
 
 async function openBookInReader(book, options = {}) {
-  await reader.open(book, options);
+  return await reader.open(book, options);
 }
 
 function notesSyncMessage() {
