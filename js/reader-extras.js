@@ -11,7 +11,7 @@
  * Extract Table of Contents (Kapitujt) from a PDFDocumentProxy.
  * Returns flat array: Array<{ title: string, page: number, depth: number }>
  */
-import { cleanQuoteText } from './pdf-text-utils.js';
+import { cleanQuoteText } from './pdf-text-utils.js?v=53';
 
 export async function extractPdfOutline(pdfDoc) {
   if (!pdfDoc) return [];
@@ -501,9 +501,11 @@ function buildCompactTextIndex(rawText) {
 
 function normalizeMatchFold(text) {
   return cleanQuoteText(text)
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => String('⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(ch)))
     .replace(/[’‘‛`´]/g, "'")
     .replace(/[“”„«»]/g, '"')
     .replace(/[–—−]/g, '-')
+    .replace(/\s+/g, ' ')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
@@ -1206,7 +1208,7 @@ async function drawNotesSummaryPagesIntoDoc(
     const refNum = idx + 1;
     const supLabel = sanitizeForEmbeddedFont(String(refNum), fontSerif);
     const supW = fontSerif.widthOfTextAtSize(supLabel, supSize);
-    const cleanQuote = (h.quote || '').replace(/\s+/g, ' ').trim();
+    const cleanQuote = cleanQuoteText(h.quote || '');
     const cleanNote = (h.note || '').replace(/\r/g, '').trim();
 
     const refCitation = `${refNum}. Fq. ${h.page || 1}`;
@@ -1221,32 +1223,47 @@ async function drawNotesSummaryPagesIntoDoc(
     };
 
     if (cleanQuote) {
-      const quoteLines = wrapTextLinesPdf(cleanQuote, fontSerif, bodySize, contentW);
+      const quoteParagraphs = cleanQuote
+        .split(/\n{2,}/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const wrappedParagraphs = quoteParagraphs.map((para) =>
+        wrapTextLinesPdf(para, fontSerif, bodySize, contentW)
+      );
+      const totalQuoteLines = wrappedParagraphs.reduce((sum, arr) => sum + arr.length, 0);
       // Avoid stranding a single orphan first line at the bottom of a page
-      ensureSpace(Math.min(quoteLines.length, 2) * bodyLeading + 10, fnLines.length);
+      ensureSpace(Math.min(totalQuoteLines, 2) * bodyLeading + 10, fnLines.length);
 
-      for (let li = 0; li < quoteLines.length; li++) {
-        ensureSpace(bodyLeading, footnoteAdded ? 0 : fnLines.length);
-        const lineText = quoteLines[li];
-        const isLastLine = li === quoteLines.length - 1;
-        if (lineText) {
-          page.drawText(lineText, { x: marginX, y, size: bodySize, font: fontSerif, color: bookInk });
+      for (let pi = 0; pi < wrappedParagraphs.length; pi++) {
+        const paraLines = wrappedParagraphs[pi];
+        const isLastPara = pi === wrappedParagraphs.length - 1;
+        if (pi > 0) {
+          y -= 6;
+          ensureSpace(Math.min(paraLines.length, 2) * bodyLeading, footnoteAdded ? 0 : fnLines.length);
         }
+        for (let li = 0; li < paraLines.length; li++) {
+          ensureSpace(bodyLeading, footnoteAdded ? 0 : fnLines.length);
+          const lineText = paraLines[li];
+          const isLastLine = isLastPara && li === paraLines.length - 1;
+          if (lineText) {
+            page.drawText(lineText, { x: marginX, y, size: bodySize, font: fontSerif, color: bookInk });
+          }
 
-        // Draw raised classic book superscript reference numeral right after the final character
-        if (isLastLine) {
-          const lineW = lineText ? fontSerif.widthOfTextAtSize(lineText, bodySize) : 0;
-          const supX = Math.min(marginX + contentW - supW, marginX + lineW + 1.5);
-          page.drawText(supLabel, {
-            x: supX,
-            y: y + supRise,
-            size: supSize,
-            font: fontSerif,
-            color: bookInk,
-          });
-          attachFootnote();
+          // Draw raised classic book superscript reference numeral right after the final character
+          if (isLastLine) {
+            const lineW = lineText ? fontSerif.widthOfTextAtSize(lineText, bodySize) : 0;
+            const supX = Math.min(marginX + contentW - supW, marginX + lineW + 1.5);
+            page.drawText(supLabel, {
+              x: supX,
+              y: y + supRise,
+              size: supSize,
+              font: fontSerif,
+              color: bookInk,
+            });
+            attachFootnote();
+          }
+          y -= bodyLeading;
         }
-        y -= bodyLeading;
       }
     }
 

@@ -21,7 +21,7 @@
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
 import { storage } from './storage.js?v=52';
-import { fragmentSeparator, findOriginalPageFont } from './pdf-text-utils.js?v=51';
+import { fragmentSeparator, findOriginalPageFont } from './pdf-text-utils.js?v=53';
 
 const BUILTIN_FONTS = {
   sans: {
@@ -296,9 +296,9 @@ function computeLivePreviewScaleFactor(text, cssFamily, cssWeight, cssStyle, nom
 }
 
 /**
- * Calibrate a substituted PDF font's size against BOTH the original text's advance width
- * AND the original printed ink height sampled from #pdfCanvas so edited letters NEVER
- * come out bigger than the original book design!
+ * Calibrate a substituted PDF font's size against the original line's advance width
+ * so edited text stays visually faithful to the original book without ever shrinking
+ * 30% smaller (which happens if WinAscent heightAtSize is wrongly compared to CapHeight).
  */
 function calibrateFontSizeToOriginal(font, patch, runSize) {
   const refOrigSize = patch.originalFontSize || patch.pdfFontSize || runSize;
@@ -309,31 +309,18 @@ function calibrateFontSizeToOriginal(font, patch, runSize) {
   }
 
   let widthRatio = 1;
-  if (patch.originalText && patch.originalText.trim().length >= 2 && patch.originalWidthPdf > 4) {
+  if (patch.originalText && patch.originalText.trim().length >= 4 && patch.originalWidthPdf > 8) {
     try {
       const measuredW = font.widthOfTextAtSize(patch.originalText, refOrigSize);
       if (measuredW > 0) {
         const rawW = patch.originalWidthPdf / measuredW;
-        if (rawW > 0.45 && rawW < 1.35) {
-          widthRatio = Math.max(0.58, Math.min(1.01, rawW));
+        // Gently calibrate only if the substituted font is genuinely wider; never crush justified/short lines!
+        if (rawW > 0.72 && rawW < 1.25) {
+          widthRatio = Math.max(0.90, Math.min(1.03, rawW));
         }
       }
     } catch {
       // ignore if originalText contains chars outside this font
-    }
-  }
-
-  let heightRatio = 1;
-  const hasTallChar = /[A-ZËÇ0-9bdfhklt]/.test(patch.originalText || '');
-  if (hasTallChar && patch.visualAscentPdf > 2 && typeof font.heightAtSize === 'function') {
-    try {
-      const fontCapH = font.heightAtSize(refOrigSize, { descender: false });
-      if (fontCapH > 0 && fontCapH > patch.visualAscentPdf * 1.06) {
-        const rawH = (patch.visualAscentPdf * 1.03) / fontCapH;
-        heightRatio = Math.max(0.58, Math.min(1.01, rawH));
-      }
-    } catch {
-      // ignore
     }
   }
 
@@ -342,7 +329,7 @@ function calibrateFontSizeToOriginal(font, patch, runSize) {
     horizRatio = patch.horizScale;
   }
 
-  const fitRatio = Math.min(widthRatio, heightRatio, horizRatio);
+  const fitRatio = Math.min(widthRatio, horizRatio);
   if (Math.abs(fitRatio - 1) < 0.015) return runSize;
   return Math.max(5, Math.round(runSize * fitRatio * 100) / 100);
 }
@@ -1436,7 +1423,7 @@ function buildEditableBlocks(textContent, viewport, cropTransform, pdfPageObj = 
     if (blk.isCentered) {
       blk.colWidthCss = Math.min(maxW - 24, Math.max(blk.width + 90, maxW * 0.72));
     } else if (blk.isFlowParagraph) {
-      blk.colWidthCss = Math.min(maxW - blk.left - safeRightMargin, Math.max(blk.width + 6, 80));
+      blk.colWidthCss = Math.min(maxW - blk.left - safeRightMargin, Math.max(blk.width, 80));
     } else {
       blk.colWidthCss = Math.max(blk.width + 10, maxW - blk.left - safeRightMargin);
     }
@@ -1939,7 +1926,10 @@ export class PdfDirectEditor {
       const div = document.createElement('div');
       div.className = 'pdf-block-line';
       const origLine = !state.isFlowParagraph ? state.origLines?.[lineIdx] : null;
-      if (origLine && state.origLines.length > 1) {
+      if (state.isFlowParagraph && lineIdx === 0 && state.origLines?.length > 1) {
+        const firstIndent = Math.max(0, (state.origLines[0]?.left || state.origLeft) - state.origLeft);
+        if (firstIndent > 1.5) div.style.textIndent = `${firstIndent.toFixed(1)}px`;
+      } else if (origLine && state.origLines.length > 1) {
         div.style.minHeight = `${Math.max(10, state.lineStepCss).toFixed(1)}px`;
         const indentPx = Math.max(0, origLine.left - state.origLeft);
         if (indentPx > 1) div.style.paddingLeft = `${indentPx.toFixed(1)}px`;
@@ -3180,9 +3170,10 @@ export class PdfDirectEditor {
             fontCache[autoKey] = await pdfLibDoc.embedFont(rec.bytes, { subset: true });
           }
           if (fontSupportsAllGlyphs(fontCache[autoKey], textToDraw)) {
+            const hz = patch.horizScale && patch.horizScale > 0.5 && patch.horizScale < 0.96 ? patch.horizScale : 1;
             return {
               font: fontCache[autoKey],
-              calibratedSize: calibrateFontSizeToOriginal(fontCache[autoKey], patch, patch.pdfFontSize),
+              calibratedSize: hz < 1 ? Math.max(5, Math.round(patch.pdfFontSize * hz * 100) / 100) : patch.pdfFontSize,
             };
           }
         } catch {
@@ -3376,8 +3367,12 @@ export class PdfDirectEditor {
         });
 
         const baseOrigLine = blk.origLines[0];
-        const cssBaseLeft = (baseOrigLine ? baseOrigLine.left : blk.origLeft) + blk.offsetX;
-        const [baseTx] = vp.convertToPdfPoint(cssBaseLeft + offX, (baseOrigLine?.baselineY || blk.origTop) + offY);
+        const bodyLeftCss = blk.origLeft + blk.offsetX;
+        const firstLineIndentCss = blk.isFlowParagraph
+          ? Math.max(0, (baseOrigLine ? baseOrigLine.left : blk.origLeft) - blk.origLeft)
+          : 0;
+        const firstLineIndentPdf = firstLineIndentCss / vp.scale;
+        const [bodyTx] = vp.convertToPdfPoint(bodyLeftCss + offX, (baseOrigLine?.baselineY || blk.origTop) + offY);
         const [origCenterPdfX] = vp.convertToPdfPoint(
           blk.origLeft + blk.origWidth / 2 + blk.offsetX + offX,
           (baseOrigLine?.baselineY || blk.origTop) + offY
@@ -3386,7 +3381,7 @@ export class PdfDirectEditor {
         const colWidthPdf = (blk.colWidthCss || blk.origWidth || 300) / vp.scale;
         const maxWidthPdf = blk.isCentered
           ? Math.max(40, Math.min(colWidthPdf, pdfPageSize.width - 24))
-          : Math.max(40, Math.min(colWidthPdf, pdfPageSize.width - baseTx - 12));
+          : Math.max(40, Math.min(colWidthPdf, pdfPageSize.width - bodyTx - 12));
 
         // Build wrapped visual lines preserving per-run font, size, and color!
         const visualLines = [];
@@ -3486,7 +3481,12 @@ export class PdfDirectEditor {
               const isSpace = /^\s+$/.test(tok);
               if (isSpace && curLine.length === 0) continue; // trim leading space on wrapped line
               const w = measureToken(tok, rr);
-              if (!isSpace && curLine.length > 0 && curLineW + w > maxWidthPdf + 1.5) {
+              const isFirstIndentedLine =
+                blk.isFlowParagraph && visualLines.length === 0 && firstLineIndentPdf > 1;
+              const activeLineMaxW = isFirstIndentedLine
+                ? Math.max(40, maxWidthPdf - firstLineIndentPdf)
+                : maxWidthPdf;
+              if (!isSpace && curLine.length > 0 && curLineW + w > activeLineMaxW + 1.5) {
                 // Trim trailing whitespace before line break
                 const tail = curLine[curLine.length - 1];
                 if (tail && /\s+$/.test(tail.text)) {
@@ -3517,8 +3517,10 @@ export class PdfDirectEditor {
           const lineSegs = visualLines[vIdx];
           if (!lineSegs || !lineSegs.length) continue;
 
-          const matchedOrig = !blk.isFlowParagraph ? blk.origLines[vIdx] : blk.origLines[vIdx];
-          const cssLineLeft = (matchedOrig ? matchedOrig.left : baseOrigLine.left) + blk.offsetX;
+          const matchedOrig = blk.origLines[vIdx];
+          const cssLineLeft = blk.isFlowParagraph
+            ? bodyLeftCss + (vIdx === 0 ? firstLineIndentCss : 0)
+            : (matchedOrig ? matchedOrig.left : baseOrigLine.left) + blk.offsetX;
           const cssBaselineY =
             (matchedOrig
               ? matchedOrig.baselineY

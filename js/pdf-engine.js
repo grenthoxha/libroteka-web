@@ -9,7 +9,7 @@
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
 import { findMatchesInPage } from './search-engine.js';
-import { fragmentSeparator } from './pdf-text-utils.js';
+import { fragmentSeparator } from './pdf-text-utils.js?v=53';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   '../vendor/pdfjs/pdf.worker.min.mjs',
@@ -551,6 +551,78 @@ function measureExactCharRange(str, startChar, endChar, cssFont, totalWidth) {
  * multi-word AND queries, -exclusions, fuzzy typos, and multi-line user highlights ALL highlight
  * the exact letters with font-calibrated proportional widths!
  */
+/**
+ * Filter out white-out-covered old text items left behind in PDF streams after direct PDF edits
+ * (PDF painter's algorithm: later text lines drawn over earlier lines at the same coordinates replace them!).
+ */
+export function filterOccludedTextContent(textContent, viewport) {
+  if (!textContent?.items?.length || !viewport) return textContent;
+  const rawItems = textContent.items;
+  const lineGroups = [];
+
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const it = rawItems[idx];
+    if (typeof it?.str !== 'string' || !it.str.length) continue;
+    const tx = pdfjsLib.Util.transform(viewport.transform, it.transform);
+    const fontH = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
+    const left = tx[4];
+    const baselineY = tx[5];
+    const width = Math.max((it.width || 0) * viewport.scale, it.str.trim() ? fontH * 0.35 : 0);
+
+    const prev = lineGroups[lineGroups.length - 1];
+    const sameLine =
+      prev &&
+      Math.abs(prev.baselineY - baselineY) <= Math.min(prev.fontH, fontH) * 0.28 &&
+      left - prev.right < Math.max(prev.fontH, fontH) * 2.2 &&
+      left >= prev.left - 3;
+
+    if (sameLine) {
+      prev.indices.push(idx);
+      prev.left = Math.min(prev.left, left);
+      prev.right = Math.max(prev.right, left + width);
+      prev.fontH = Math.max(prev.fontH, fontH);
+      prev.maxOrder = idx;
+      prev.hasText = prev.hasText || Boolean(it.str.trim());
+    } else {
+      lineGroups.push({
+        indices: [idx],
+        left,
+        right: left + width,
+        baselineY,
+        fontH,
+        maxOrder: idx,
+        hasText: Boolean(it.str.trim()),
+      });
+    }
+  }
+
+  const occludedIndices = new Set();
+  for (let i = 0; i < lineGroups.length; i++) {
+    const a = lineGroups[i];
+    if (!a.hasText) continue;
+    const aW = Math.max(1, a.right - a.left);
+    for (let j = i + 1; j < lineGroups.length; j++) {
+      const b = lineGroups[j];
+      if (!b.hasText || b.maxOrder <= a.maxOrder) continue;
+      const yTol = Math.max(a.fontH, b.fontH) * 0.6;
+      if (Math.abs(a.baselineY - b.baselineY) > yTol) continue;
+      const bW = Math.max(1, b.right - b.left);
+      const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      const minW = Math.max(8, Math.min(aW, bW));
+      if (xOverlap / minW >= 0.42) {
+        for (const k of a.indices) occludedIndices.add(k);
+        break;
+      }
+    }
+  }
+
+  if (!occludedIndices.size) return textContent;
+  return {
+    ...textContent,
+    items: rawItems.filter((_, idx) => !occludedIndices.has(idx)),
+  };
+}
+
 export function computePdfHighlightRects(
   textContent,
   viewport,
@@ -560,7 +632,8 @@ export function computePdfHighlightRects(
 ) {
   if (!query || !query.trim() || !textContent?.items?.length) return [];
 
-  const items = textContent.items.filter((it) => typeof it.str === 'string' && it.str.length > 0);
+  const cleanTC = filterOccludedTextContent(textContent, viewport);
+  const items = cleanTC.items.filter((it) => typeof it.str === 'string' && it.str.length > 0);
   if (!items.length) return [];
 
   // Build combined page text using the exact same visual-gap rules as reconstructPageText & renderPdfTextLayer
@@ -800,11 +873,10 @@ export function renderPdfTextLayer(textContent, viewport, containerEl, cropTrans
   containerEl.style.height = `${Math.floor(maxH)}px`;
 
   const mCtx = getMeasureCtx();
-  const frag = document.createDocumentFragment();
-  let lastY = null;
-  let lastRight = null;
+  const entries = [];
+  const visibleTC = filterOccludedTextContent(textContent, viewport);
 
-  for (const [itemIndex, item] of textContent.items.entries()) {
+  for (const [itemIndex, item] of visibleTC.items.entries()) {
     if (typeof item.str !== 'string' || !item.str.length) continue;
 
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
@@ -819,40 +891,160 @@ export function renderPdfTextLayer(textContent, viewport, containerEl, cropTrans
       continue;
     }
 
-    if (lastY !== null && Math.abs(top - lastY) > fontHeight * 0.55) {
-      frag.appendChild(document.createTextNode('\n'));
-    } else if (lastY !== null && lastRight !== null && left - lastRight > fontHeight * 0.08) {
-      frag.appendChild(document.createTextNode(' '));
-    }
-    lastY = top;
-    lastRight = left + targetWidth;
+    entries.push({
+      itemIndex,
+      item,
+      fontHeight,
+      angle,
+      metrics,
+      left,
+      top,
+      right: left + Math.max(targetWidth, 0),
+      bottom: top + fontHeight,
+      cy: top + fontHeight * 0.5,
+      targetWidth,
+    });
+  }
 
-    const span = document.createElement('span');
-    span.className = 'pdf-text-span';
-    span.dataset.pdfItemIndex = String(itemIndex);
-    span.textContent = item.str;
-    span.style.left = `${left.toFixed(2)}px`;
-    span.style.top = `${top.toFixed(2)}px`;
-    span.style.fontSize = `${fontHeight.toFixed(2)}px`;
-    span.style.fontFamily = metrics.family;
+  // Group spans into transitive visual lines so out-of-order PDF streams and raised superscripts
+  // never scramble browser drag-selection or copy-paste!
+  const heights = entries.map((e) => e.fontHeight).sort((a, b) => a - b);
+  const medianH = heights.length ? heights[Math.floor(heights.length * 0.5)] : 12;
+  const primary = [];
+  const smallSup = [];
+  for (const e of entries) {
+    if (/^\d{1,3}$/.test(e.item.str.trim()) && e.fontHeight < medianH * 0.84) smallSup.push(e);
+    else primary.push(e);
+  }
+  primary.sort((a, b) => a.cy - b.cy || a.left - b.left);
 
-    const transforms = [];
-    if (Math.abs(angle) > 0.01) {
-      transforms.push(`rotate(${angle.toFixed(4)}rad)`);
-    }
-    if (targetWidth > 2) {
-      mCtx.font = metrics.cssFont;
-      const measured = mCtx.measureText(item.str).width;
-      if (measured > 0) {
-        const scaleX = targetWidth / measured;
-        transforms.push(`scaleX(${scaleX.toFixed(4)})`);
+  const lines = [];
+  for (const e of primary) {
+    let bestLine = null;
+    let bestDist = Infinity;
+    for (const line of lines) {
+      const tol = Math.max(line.bodyH, e.fontHeight) * 0.48;
+      const dist = Math.abs(e.cy - line.cy);
+      if (dist <= tol && dist < bestDist) {
+        bestDist = dist;
+        bestLine = line;
       }
     }
-    if (transforms.length) {
-      span.style.transform = transforms.join(' ');
+    if (bestLine) {
+      bestLine.items.push(e);
+      bestLine.top = Math.min(bestLine.top, e.top);
+      bestLine.bottom = Math.max(bestLine.bottom, e.bottom);
+      bestLine.left = Math.min(bestLine.left, e.left);
+      bestLine.right = Math.max(bestLine.right, e.right);
+      bestLine.sumCy += e.cy;
+      bestLine.cy = bestLine.sumCy / bestLine.items.length;
+      bestLine.bodyH = Math.max(bestLine.bodyH, e.fontHeight);
+    } else {
+      lines.push({
+        items: [e],
+        top: e.top,
+        bottom: e.bottom,
+        left: e.left,
+        right: e.right,
+        sumCy: e.cy,
+        cy: e.cy,
+        bodyH: e.fontHeight,
+      });
+    }
+  }
+  for (const s of smallSup) {
+    let bestLine = null;
+    let bestDist = Infinity;
+    for (const line of lines) {
+      if (s.top >= line.top - line.bodyH * 0.45 && s.bottom <= line.bottom + line.bodyH * 0.25) {
+        const d = Math.abs(s.top - line.top);
+        if (d < bestDist) {
+          bestDist = d;
+          bestLine = line;
+        }
+      }
+    }
+    if (bestLine) {
+      bestLine.items.push(s);
+      bestLine.right = Math.max(bestLine.right, s.right);
+    } else {
+      lines.push({
+        items: [s],
+        top: s.top,
+        bottom: s.bottom,
+        left: s.left,
+        right: s.right,
+        sumCy: s.cy,
+        cy: s.cy,
+        bodyH: s.fontHeight,
+      });
+    }
+  }
+  lines.sort((a, b) => a.top - b.top || a.left - b.left);
+  for (const line of lines) line.items.sort((a, b) => a.left - b.left || a.itemIndex - b.itemIndex);
+
+  const bodyLines = lines.filter((l) => l.items.reduce((s, it) => s + it.item.str.trim().length, 0) >= 12);
+  const lefts = (bodyLines.length ? bodyLines : lines).map((l) => l.left).sort((a, b) => a - b);
+  const rights = (bodyLines.length ? bodyLines : lines).map((l) => l.right).sort((a, b) => a - b);
+  const bodyLeft = lefts.length ? lefts[Math.floor(lefts.length * 0.15)] : 0;
+  const bodyRight = rights.length ? rights[Math.floor(rights.length * 0.85)] : 0;
+  const flushLeftCount = bodyLines.filter((l) => Math.abs(l.left - bodyLeft) <= Math.max(5, l.bodyH * 0.4)).length;
+  const hasFlushLeftBody = flushLeftCount >= 2 && flushLeftCount / Math.max(1, bodyLines.length) >= 0.35;
+
+  const frag = document.createDocumentFragment();
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (li > 0) {
+      const prevLine = lines[li - 1];
+      const maxH = Math.max(prevLine.bodyH, line.bodyH);
+      const gapY = line.top - prevLine.bottom;
+      const prevText = prevLine.items.map((x) => x.item.str).join('').trim();
+      const extraGap = gapY > maxH * 0.55;
+      const fontShift = Math.abs(line.bodyH - prevLine.bodyH) / maxH > 0.22;
+      const indented = hasFlushLeftBody && line.left - bodyLeft > Math.max(line.bodyH * 0.72, 7);
+      const shortPrev =
+        bodyRight > bodyLeft + maxH * 6 &&
+        bodyRight - prevLine.right > prevLine.bodyH * 2.1 &&
+        /[.!?:…»”')\d]\s*$/.test(prevText);
+      frag.appendChild(document.createTextNode(extraGap || fontShift || indented || shortPrev ? '\n\n' : '\n'));
     }
 
-    frag.appendChild(span);
+    let prevItem = null;
+    for (const entry of line.items) {
+      const { itemIndex, item, fontHeight, angle, metrics, left, top, targetWidth } = entry;
+      if (prevItem) {
+        const sep = fragmentSeparator(prevItem.item.str, item.str, left - prevItem.right, Math.max(prevItem.fontHeight, fontHeight));
+        if (sep) frag.appendChild(document.createTextNode(sep));
+      }
+      prevItem = entry;
+
+      const span = document.createElement('span');
+      span.className = 'pdf-text-span';
+      span.dataset.pdfItemIndex = String(itemIndex);
+      span.textContent = item.str;
+      span.style.left = `${left.toFixed(2)}px`;
+      span.style.top = `${top.toFixed(2)}px`;
+      span.style.fontSize = `${fontHeight.toFixed(2)}px`;
+      span.style.fontFamily = metrics.family;
+
+      const transforms = [];
+      if (Math.abs(angle) > 0.01) {
+        transforms.push(`rotate(${angle.toFixed(4)}rad)`);
+      }
+      if (targetWidth > 2) {
+        mCtx.font = metrics.cssFont;
+        const measured = mCtx.measureText(item.str).width;
+        if (measured > 0) {
+          const scaleX = targetWidth / measured;
+          transforms.push(`scaleX(${scaleX.toFixed(4)})`);
+        }
+      }
+      if (transforms.length) {
+        span.style.transform = transforms.join(' ');
+      }
+
+      frag.appendChild(span);
+    }
   }
 
   containerEl.appendChild(frag);

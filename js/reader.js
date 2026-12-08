@@ -17,7 +17,9 @@ import {
   renderPageThumbnail,
   computePdfHighlightRects,
   renderPdfTextLayer,
-} from './pdf-engine.js?v=51';
+  filterOccludedTextContent,
+  reconstructPageText,
+} from './pdf-engine.js?v=54';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -37,9 +39,13 @@ import {
   appendNotesSummaryToBookPdf,
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
-} from './reader-extras.js?v=49';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=52';
-import { mergeMarkerFragments } from './pdf-text-utils.js';
+} from './reader-extras.js?v=53';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=54';
+import {
+  mergeMarkerFragments,
+  orderPdfWordBoxes,
+  joinOrderedWordBoxes,
+} from './pdf-text-utils.js?v=53';
 import { storage } from './storage.js?v=52';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
@@ -385,6 +391,21 @@ export class BookReader {
           }
         }
         this.pdfDoc = await loadPdfDocument(newArrayBuffer);
+        // Re-extract clean visible page text (excluding white-out-covered old text) for accurate search & notes!
+        try {
+          const savedPdfPage = await this.pdfDoc.getPage(pageNum);
+          const vp1 = savedPdfPage.getViewport({ scale: 1 });
+          const rawTC = await savedPdfPage.getTextContent();
+          const cleanTC = filterOccludedTextContent(rawTC, vp1);
+          const cleanText = reconstructPageText(cleanTC);
+          if (cleanText) {
+            pageObj.text = cleanText;
+            await this.callbacks.onSaveModifiedPdf?.(this.book.id, newArrayBuffer, this.pagesText, pageNum);
+          }
+          savedPdfPage.cleanup();
+        } catch {
+          // keep patched text fallback
+        }
         this.thumbsBuiltForBookId = null;
         this.scrollBuiltForKey = null;
         await this.renderCurrentPage();
@@ -717,9 +738,17 @@ export class BookReader {
       }
       const selection = window.getSelection();
       if (!this.el.noteModal.hidden) return;
-      const text = cleanContinuousQuoteText(selection?.toString() || '');
       const activeContainer = this.mode === 'pdf' ? this.el.pdfTextLayer : this.el.textContent;
-      if (text.length < 2 || !selection?.anchorNode || !activeContainer?.contains(selection.anchorNode)) {
+      const rawText = selection?.toString() || '';
+      if (!selection?.anchorNode || !activeContainer?.contains(selection.anchorNode)) {
+        if (!this.editingHighlightId) this.hideSelectionBar();
+        return;
+      }
+      const text =
+        this.mode === 'pdf'
+          ? this.extractCleanPdfSelectionText(selection, rawText)
+          : cleanContinuousQuoteText(rawText);
+      if (text.length < 2) {
         if (!this.editingHighlightId) this.hideSelectionBar();
         return;
       }
@@ -1445,8 +1474,8 @@ export class BookReader {
   showMarkerSelectionPreview(words) {
     const preview = document.getElementById('readerSelectionPreview');
     if (!preview || !words?.length) return;
-    const quote = this.joinMarkerWordBoxes(words);
-    preview.textContent = `${words.length} fjalë · ${quote.length > 150 ? quote.slice(0, 147) + '…' : quote}`;
+    const previewText = this.joinMarkerWordBoxes(words).replace(/\s+/g, ' ');
+    preview.textContent = `${words.length} fjalë · ${previewText.length > 150 ? previewText.slice(0, 147) + '…' : previewText}`;
     preview.style.top = `${Math.max(8, this.el.stage.getBoundingClientRect().top + 8)}px`;
     preview.hidden = false;
   }
@@ -1461,7 +1490,8 @@ export class BookReader {
     this.selectedTextCache = text;
     this.editingHighlightId = existingHighlightId;
 
-    const short = text.length > 56 ? `${text.slice(0, 56)}…` : text;
+    const singleLine = text.replace(/\s+/g, ' ').trim();
+    const short = singleLine.length > 56 ? `${singleLine.slice(0, 56)}…` : singleLine;
     if (this.el.selSnippetText) this.el.selSnippetText.textContent = `"${short}"`;
     if (this.el.selSnippetRow) this.el.selSnippetRow.hidden = false;
     if (this.el.selDeleteHighlightBtn) this.el.selDeleteHighlightBtn.hidden = !existingHighlightId;
@@ -1552,10 +1582,10 @@ export class BookReader {
     }
   }
 
-  buildMarkerWordBoxes() {
+  buildMarkerWordBoxes(force = false) {
     this.markerWordBoxes = [];
     const layer = this.el.pdfMarkerLayer;
-    if (!layer || !this.highlightPenActive || !this.lastTextContent || !this.lastViewport) return;
+    if ((!force && !this.highlightPenActive) || !this.lastTextContent || !this.lastViewport) return;
 
     const vp = this.lastViewport;
     const crop = this.lastCropTransform;
@@ -1564,8 +1594,10 @@ export class BookReader {
     const maxW = crop?.displayWidth || vp.width;
     const maxH = crop?.displayHeight || vp.height;
 
-    layer.style.width = `${Math.floor(maxW)}px`;
-    layer.style.height = `${Math.floor(maxH)}px`;
+    if (layer) {
+      layer.style.width = `${Math.floor(maxW)}px`;
+      layer.style.height = `${Math.floor(maxH)}px`;
+    }
 
     const mCanvas = this._markerMeasureCanvas || (this._markerMeasureCanvas = document.createElement('canvas'));
     const mCtx = mCanvas.getContext('2d');
@@ -1583,7 +1615,8 @@ export class BookReader {
     const words = [];
     const textLayerRect = this.el.pdfTextLayer.getBoundingClientRect();
     const textSpans = new Map([...this.el.pdfTextLayer.querySelectorAll('[data-pdf-item-index]')].map((span) => [Number(span.dataset.pdfItemIndex), span]));
-    const textItems = this.lastTextContent.items || [];
+    const visibleTC = filterOccludedTextContent(this.lastTextContent, vp);
+    const textItems = visibleTC.items || [];
     for (let itemIndex = 0; itemIndex < textItems.length; itemIndex++) {
       const item = textItems[itemIndex];
       const str = item.str;
@@ -1610,9 +1643,9 @@ export class BookReader {
         const preW = mCtx.measureText(str.slice(0, m.index)).width * scaleRatio;
         const wordW = Math.max(6, mCtx.measureText(wText).width * scaleRatio);
         let left = itemLeft + preW;
-        let top = itemTop;
+        const top = itemTop;
         let width = wordW;
-        let height = itemH;
+        const height = itemH;
         const textNode = textSpans.get(itemIndex)?.firstChild;
         if (textNode?.nodeType === Node.TEXT_NODE && textNode.length >= m.index + wText.length) {
           const range = document.createRange();
@@ -1620,10 +1653,11 @@ export class BookReader {
           range.setEnd(textNode, m.index + wText.length);
           const bounds = range.getBoundingClientRect();
           if (bounds.width > 0 && bounds.height > 0) {
-            left = bounds.left - textLayerRect.left;
-            top = bounds.top - textLayerRect.top;
-            width = bounds.width;
-            height = bounds.height;
+            const bLeft = bounds.left - textLayerRect.left;
+            if (Math.abs(bLeft - left) <= Math.max(6, fontH * 0.6)) {
+              left = bLeft;
+              width = bounds.width;
+            }
           }
         }
         if (left + width < 0 || left > maxW || top + height < 0 || top > maxH) continue;
@@ -1642,14 +1676,70 @@ export class BookReader {
       }
     }
 
-    // Sort cleanly in top-to-bottom, left-to-right reading order & merge kerning-split fragments!
-    words.sort((a, b) => {
-      const lineTol = Math.min(a.height, b.height) * 0.5;
-      if (Math.abs(a.cy - b.cy) > lineTol) return a.cy - b.cy;
-      return a.left - b.left;
-    });
+    // Sort with 100% transitive visual line clustering (attaching raised superscripts to their true line)
+    // and merge kerning-split fragments without ever scrambling reading order!
+    this.markerWordBoxes = mergeMarkerFragments(orderPdfWordBoxes(words));
+  }
 
-    this.markerWordBoxes = mergeMarkerFragments(words);
+  extractCleanPdfSelectionText(selection, fallbackRaw = '') {
+    const fallback = cleanContinuousQuoteText(fallbackRaw || selection?.toString() || '');
+    if (!selection?.rangeCount || !this.el.pdfTextLayer || !this.lastTextContent || !this.lastViewport) {
+      return fallback;
+    }
+    try {
+      if (!this.markerWordBoxes.length) this.buildMarkerWordBoxes(true);
+      if (!this.markerWordBoxes.length) return fallback;
+
+      const layerRect = this.el.pdfTextLayer.getBoundingClientRect();
+      const selRects = Array.from(selection.getRangeAt(0).getClientRects())
+        .map((r) => ({
+          left: r.left - layerRect.left,
+          top: r.top - layerRect.top,
+          right: r.right - layerRect.left,
+          bottom: r.bottom - layerRect.top,
+          width: r.width,
+          height: r.height,
+        }))
+        .filter((r) => r.width >= 2 && r.height >= 3);
+      if (!selRects.length) return fallback;
+
+      const matched = [];
+      for (const w of this.markerWordBoxes) {
+        const wArea = Math.max(1, w.width * w.height);
+        let hit = false;
+        for (const sr of selRects) {
+          const ix = Math.max(0, Math.min(w.left + w.width, sr.right) - Math.max(w.left, sr.left));
+          const iy = Math.max(0, Math.min(w.top + w.height, sr.bottom) - Math.max(w.top, sr.top));
+          const inter = ix * iy;
+          if (inter / wArea >= 0.48 || (w.cx >= sr.left && w.cx <= sr.right && w.cy >= sr.top && w.cy <= sr.bottom)) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) matched.push(w);
+      }
+
+      if (!matched.length) return fallback;
+      const joined = joinOrderedWordBoxes(matched);
+      if (!joined) return fallback;
+
+      // Verify compact alphanumerics match closely so mid-word partial selections still stay exact
+      const compact = (s) =>
+        String(s || '')
+          .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => String('⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(ch)))
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+      const cJoined = compact(joined);
+      const cFallback = compact(fallback);
+      if (cJoined && cFallback && (cJoined === cFallback || Math.abs(cJoined.length - cFallback.length) <= 2)) {
+        return joined;
+      }
+      return fallback;
+    } catch {
+      return fallback;
+    }
   }
 
   captureSelectionRectsFrac(selection) {
@@ -1678,27 +1768,7 @@ export class BookReader {
   }
 
   joinMarkerWordBoxes(selectedWords) {
-    if (!Array.isArray(selectedWords) || !selectedWords.length) return '';
-    let out = '';
-    for (let i = 0; i < selectedWords.length; i++) {
-      const w = selectedWords[i];
-      const txt = String(w.text || '').trim();
-      if (!txt) continue;
-      if (!out) {
-        out = txt;
-        continue;
-      }
-      const prev = selectedWords[i - 1];
-      const wrappedLine = prev && w.top > prev.top + Math.min(prev.height, w.height) * 0.45;
-      if (wrappedLine && /[a-zA-ZëçËÇäöüÄÖÜ]-$/.test(out) && /^[a-zëçäöüàèéìòù]/.test(txt)) {
-        out = out.slice(0, -1) + txt;
-      } else if (/^[,.;:!?…»)\]]/.test(txt)) {
-        out += txt;
-      } else {
-        out += ` ${txt}`;
-      }
-    }
-    return cleanContinuousQuoteText(out);
+    return joinOrderedWordBoxes(selectedWords);
   }
 
   wordBoxesToRectsFrac(selectedWords) {
@@ -3713,11 +3783,18 @@ export class BookReader {
         }
       }
 
-      const candidateRects = hl.quote
+      // Fold superscripts (¹²³ -> 123) and paragraph breaks (\n\n -> space) so saved original-format
+      // quotes ALWAYS snap pixel-perfect onto the live PDF glyphs!
+      const matchQuery = (hl.quote || '')
+        .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => String('⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(ch)))
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const candidateRects = matchQuery
         ? computePdfHighlightRects(
             textContent,
             viewport,
-            hl.quote,
+            matchQuery,
             (str) => normalizeWithMap(str, true),
             { diacriticInsensitive: true, fuzzy: false, exactLiteral: true, cropTransform }
           )
@@ -3771,48 +3848,59 @@ export class BookReader {
       rectsByColor.get(colKey).push(...hlRects);
     }
 
-    for (const [col, list] of rectsByColor.entries()) {
-      // Merge overlapping rectangles of the same color on the same line
-      const sorted = [...list].sort((a, b) => {
-        const tol = Math.min(a.height, b.height) * 0.42;
-        if (Math.abs(a.top - b.top) > tol) return a.top - b.top;
-        return a.left - b.left;
-      });
-      const flat = [];
-      for (const r of sorted) {
-        const prev = flat[flat.length - 1];
-        const overlapsSameLine =
-          prev &&
-          !prev.angle &&
-          !r.angle &&
-          Math.abs(prev.top - r.top) <= Math.min(prev.height, r.height) * 0.42 &&
-          r.left <= prev.left + prev.width + 1;
-        if (overlapsSameLine) {
-          const right = Math.max(prev.left + prev.width, r.left + r.width);
-          const bot = Math.max(prev.top + prev.height, r.top + r.height);
-          prev.top = Math.min(prev.top, r.top);
-          prev.width = right - prev.left;
-          prev.height = bot - prev.top;
-        } else {
-          flat.push({ ...r });
+      // Prevent two DIFFERENT highlight colors from muddying each other on the exact same text box!
+      const paintedRects = [];
+      for (const [col, list] of rectsByColor.entries()) {
+        // Merge overlapping rectangles of the same color on the same line
+        const sorted = [...list].sort((a, b) => {
+          const tol = Math.min(a.height, b.height) * 0.42;
+          if (Math.abs(a.top - b.top) > tol) return a.top - b.top;
+          return a.left - b.left;
+        });
+        const flat = [];
+        for (const r of sorted) {
+          const prev = flat[flat.length - 1];
+          const overlapsSameLine =
+            prev &&
+            !prev.angle &&
+            !r.angle &&
+            Math.abs(prev.top - r.top) <= Math.min(prev.height, r.height) * 0.42 &&
+            r.left <= prev.left + prev.width + 1;
+          if (overlapsSameLine) {
+            const right = Math.max(prev.left + prev.width, r.left + r.width);
+            const bot = Math.max(prev.top + prev.height, r.top + r.height);
+            prev.top = Math.min(prev.top, r.top);
+            prev.width = right - prev.left;
+            prev.height = bot - prev.top;
+          } else {
+            flat.push({ ...r });
+          }
         }
-      }
 
-      for (const r of flat) {
-        const box = document.createElement('div');
-        if (/^#[0-9a-f]{6}$/i.test(col)) {
-          const cr = parseInt(col.slice(1, 3), 16);
-          const cg = parseInt(col.slice(3, 5), 16);
-          const cb = parseInt(col.slice(5, 7), 16);
-          box.className = 'pdf-user-hl-box';
-          box.style.background = `rgba(${cr}, ${cg}, ${cb}, 0.45)`;
-        } else {
-          box.className = `pdf-user-hl-box hl-${col}`;
+        for (const r of flat) {
+          const rArea = Math.max(1, r.width * r.height);
+          const heavilyCovered = paintedRects.some((p) => {
+            const ix = Math.max(0, Math.min(r.left + r.width, p.left + p.width) - Math.max(r.left, p.left));
+            const iy = Math.max(0, Math.min(r.top + r.height, p.top + p.height) - Math.max(r.top, p.top));
+            return (ix * iy) / rArea >= 0.65;
+          });
+          if (heavilyCovered) continue;
+          paintedRects.push(r);
+
+          const box = document.createElement('div');
+          if (/^#[0-9a-f]{6}$/i.test(col)) {
+            const cr = parseInt(col.slice(1, 3), 16);
+            const cg = parseInt(col.slice(3, 5), 16);
+            const cb = parseInt(col.slice(5, 7), 16);
+            box.className = 'pdf-user-hl-box';
+            box.style.background = `rgba(${cr}, ${cg}, ${cb}, 0.45)`;
+          } else {
+            box.className = `pdf-user-hl-box hl-${col}`;
+          }
+          applyRectStyle(box, r);
+          layer.appendChild(box);
         }
-        applyRectStyle(box, r);
-        layer.appendChild(box);
       }
-    }
 
     // 2. Render In-Book Smart Search Highlights ("phrases", AND words, -exclude, diacritics, fuzzy)
     if (!this.searchQuery) return;
