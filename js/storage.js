@@ -4,11 +4,18 @@
  */
 
 import { BUILTIN_DB_CONFIG } from './runtime-config.js';
-import { applyHighlightChanges, mergeBookRecords, repairHighlightGroups, undoHighlightRepair } from './notes-sync.js?v=47';
+import {
+  applyHighlightChanges,
+  mergeBookRecords,
+  mergeDeletedBooks,
+  repairHighlightGroups,
+  undoHighlightRepair,
+} from './notes-sync.js?v=61';
 
 const DB_NAME = 'libroteka_db';
 const DB_VERSION = 2;
 const SETTINGS_KEY = 'libroteka_settings_v1';
+const DELETED_BOOKS_KEY = 'libroteka_deleted_books_v1';
 
 const DEFAULT_SETTINGS = {
   github: {
@@ -144,6 +151,72 @@ export const storage = {
 
   clearNoteDraft(key) {
     localStorage.removeItem(`libroteka_note_draft:${key}`);
+  },
+
+  // --- Deleted Books Tombstones (prevents resurrection & guarantees GitHub cleanup) ---
+  getDeletedBooks() {
+    try {
+      const raw = localStorage.getItem(DELETED_BOOKS_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  },
+
+  getDeletedBooksTimestamps() {
+    return mergeDeletedBooks({}, this.getDeletedBooks());
+  },
+
+  markBookDeleted(book, now = Date.now()) {
+    if (!book?.id) return {};
+    const map = this.getDeletedBooks();
+    const prev = map[book.id];
+    const prevAt = typeof prev === 'object' ? Number(prev?.deletedAt) || 0 : Number(prev) || 0;
+    map[book.id] = {
+      deletedAt: Math.max(now, prevAt, (Number(book.uploadedAt) || 0) + 1),
+      pdfPath: book.pdfPath || `library/pdfs/${book.id}.pdf`,
+      textPath: book.textPath || `library/texts/${book.id}.json`,
+    };
+    try {
+      localStorage.setItem(DELETED_BOOKS_KEY, JSON.stringify(map));
+    } catch {
+      // ignore storage quota errors
+    }
+    return map;
+  },
+
+  unmarkBookDeleted(bookId) {
+    if (!bookId) return;
+    const map = this.getDeletedBooks();
+    if (bookId in map) {
+      delete map[bookId];
+      try {
+        localStorage.setItem(DELETED_BOOKS_KEY, JSON.stringify(map));
+      } catch {
+        // ignore
+      }
+    }
+  },
+
+  mergeDeletedBooks(remoteDeleted = {}) {
+    const localMap = this.getDeletedBooks();
+    const mergedTs = mergeDeletedBooks(remoteDeleted, localMap);
+    const nextMap = {};
+    for (const [id, delAt] of Object.entries(mergedTs)) {
+      const existing = typeof localMap[id] === 'object' ? localMap[id] : null;
+      nextMap[id] = {
+        deletedAt: delAt,
+        pdfPath: existing?.pdfPath || `library/pdfs/${id}.pdf`,
+        textPath: existing?.textPath || `library/texts/${id}.json`,
+      };
+    }
+    try {
+      localStorage.setItem(DELETED_BOOKS_KEY, JSON.stringify(nextMap));
+    } catch {
+      // ignore
+    }
+    return nextMap;
   },
 
   // --- Books Catalog ---

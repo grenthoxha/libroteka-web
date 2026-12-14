@@ -19,7 +19,7 @@ import {
   renderPdfTextLayer,
   filterOccludedTextContent,
   reconstructPageText,
-} from './pdf-engine.js?v=60';
+} from './pdf-engine.js?v=61';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -39,14 +39,14 @@ import {
   appendNotesSummaryToBookPdf,
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
-} from './reader-extras.js?v=60';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=60';
+} from './reader-extras.js?v=61';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=61';
 import {
   mergeMarkerFragments,
   orderPdfWordBoxes,
   joinOrderedWordBoxes,
-} from './pdf-text-utils.js?v=60';
-import { storage } from './storage.js?v=52';
+} from './pdf-text-utils.js?v=61';
+import { storage } from './storage.js?v=61';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];
 const PDF_THEME_LABELS = { normal: '☀ Dritë', sepia: '◐ Sepia', dark: '🌙 Natë' };
@@ -1046,6 +1046,21 @@ export class BookReader {
         else if (!this.el.drawer.hidden) this.el.drawer.hidden = true;
         else this.close();
         return;
+      }
+
+      if (!inInput && !this.pdfDirectEditor?.active && !this.isEditingPage && this.el.noteModal.hidden) {
+        if (
+          (e.key === 'Delete' || e.key === 'Backspace') &&
+          this.editingHighlightId &&
+          this.el.selDeleteHighlightBtn &&
+          !this.el.selDeleteHighlightBtn.hidden
+        ) {
+          e.preventDefault();
+          const targetId = this.editingHighlightId;
+          this.hideSelectionBar();
+          this.deleteHighlight(targetId);
+          return;
+        }
       }
 
       if (!inInput && !this.scrollMode) {
@@ -4635,19 +4650,30 @@ export class BookReader {
 
     const frag = document.createDocumentFragment();
     bookmarks.forEach((bm) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `drawer-item${bm.page === this.currentPage ? ' active' : ''}`;
-      btn.innerHTML = `
-        <div class="drawer-item-top"><span>Faqja ${bm.page}</span></div>
+      const row = document.createElement('div');
+      row.className = `drawer-item${bm.page === this.currentPage ? ' active' : ''}`;
+      row.innerHTML = `
+        <div class="drawer-item-top">
+          <span>Faqja ${bm.page}</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-act="del-bm" aria-label="Fshi faqerojtësin">Fshi</button>
+        </div>
         <div class="drawer-item-snippet"></div>
       `;
-      btn.querySelector('.drawer-item-snippet').textContent = bm.preview || `Faqja ${bm.page}`;
-      btn.addEventListener('click', () => {
+      row.querySelector('.drawer-item-snippet').textContent = bm.preview || `Faqja ${bm.page}`;
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('[data-act="del-bm"]')) return;
         this.goToPage(bm.page);
         if (window.innerWidth <= 820) this.el.drawer.hidden = true;
       });
-      frag.appendChild(btn);
+      row.querySelector('[data-act="del-bm"]').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!this.book) return;
+        this.book.bookmarks = (this.book.bookmarks || []).filter((b) => b.page !== bm.page);
+        this.updateBookmarkIcon();
+        this.renderBookmarksDrawer();
+        await this.callbacks.onBookmarksChange?.(this.book.id, this.book.bookmarks);
+      });
+      frag.appendChild(row);
     });
 
     container.innerHTML = '';
@@ -4680,18 +4706,26 @@ export class BookReader {
     frag.appendChild(practiceBtn);
 
     cards.forEach((fc) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'drawer-item';
-      btn.innerHTML = `
-        <div class="drawer-item-top"><span>Faqja ${fc.page || 1}</span></div>
+      const row = document.createElement('div');
+      row.className = 'drawer-item';
+      row.innerHTML = `
+        <div class="drawer-item-top">
+          <span>Faqja ${fc.page || 1}</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-act="del-fc" aria-label="Fshi kartelën">Fshi</button>
+        </div>
         <div class="drawer-item-snippet"><strong>${escapeHtml(fc.front)}</strong><br>${escapeHtml(fc.back)}</div>
       `;
-      btn.addEventListener('click', () => {
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('[data-act="del-fc"]')) return;
         this.goToPage(fc.page || 1);
         if (window.innerWidth <= 820) this.el.drawer.hidden = true;
       });
-      frag.appendChild(btn);
+      row.querySelector('[data-act="del-fc"]').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!this.book) return;
+        await this.callbacks.onDeleteFlashcard?.(this.book.id, fc.id);
+      });
+      frag.appendChild(row);
     });
 
     container.innerHTML = '';

@@ -8,7 +8,7 @@
  * Uses GitHub Git Data API for atomic multi-file commits and large binary downloads (>1MB).
  */
 
-import { catalogBook, mergeBookRecords } from './notes-sync.js?v=47';
+import { catalogBook, isBookDeleted, mergeBookRecords, mergeDeletedBooks } from './notes-sync.js?v=61';
 
 const API_BASE = 'https://api.github.com';
 const INDEX_PATH = 'library/index.json';
@@ -186,11 +186,15 @@ export class GitHubDatabase {
   async fetchIndex() {
     const result = await this.fetchJson(INDEX_PATH);
     if (!result.exists) {
-      return { exists: false, books: [], sha: null };
+      return { exists: false, books: [], deletedBooks: {}, sha: null };
     }
     return {
       exists: true,
       books: Array.isArray(result.data?.books) ? result.data.books : [],
+      deletedBooks:
+        result.data?.deletedBooks && typeof result.data.deletedBooks === 'object'
+          ? result.data.deletedBooks
+          : {},
       sha: result.sha,
     };
   }
@@ -285,10 +289,26 @@ export class GitHubDatabase {
     const commitData = await commitRes.json();
     const baseTreeSha = commitData.tree.sha;
 
-    // 2. Create blobs for each added/updated file
+    // 2. If deleting files, inspect actual Git tree (works for >1MB PDFs unlike /contents/ HEAD!)
+    let existingTreePaths = null;
+    if (files.some((f) => f.delete)) {
+      const fullTreeRes = await this.apiFetch(
+        `/repos/${this.owner}/${this.repo}/git/trees/${baseTreeSha}?recursive=1`
+      );
+      const fullTreeData = await fullTreeRes.json();
+      existingTreePaths = new Set(
+        (fullTreeData.tree || []).filter((e) => e.type === 'blob').map((e) => e.path)
+      );
+    }
+
+    // 3. Create blobs for each added/updated file & safe null-SHA entries for existing deleted files
     const treeEntries = [];
+    const seenPaths = new Set();
     for (const file of files) {
+      if (!file?.path || seenPaths.has(file.path)) continue;
       if (file.delete) {
+        if (existingTreePaths && !existingTreePaths.has(file.path)) continue;
+        seenPaths.add(file.path);
         treeEntries.push({
           path: file.path,
           mode: '100644',
@@ -296,6 +316,7 @@ export class GitHubDatabase {
           sha: null, // Setting sha to null removes the file from the tree
         });
       } else {
+        seenPaths.add(file.path);
         const blobSha = await this.createBlob(file.base64);
         treeEntries.push({
           path: file.path,
@@ -305,6 +326,8 @@ export class GitHubDatabase {
         });
       }
     }
+
+    if (!treeEntries.length) return latestCommitSha;
 
     // 3. Create new Git tree
     const treeRes = await this.apiFetch(`/repos/${this.owner}/${this.repo}/git/trees`, {
@@ -369,9 +392,17 @@ export class GitHubDatabase {
     onStatus('Duke sinkronizuar katalogun në GitHub...');
     const expectedHead = await this.ensureBranchInitialized();
     const remote = await this.fetchIndex();
+    const deletedTimestamps = mergeDeletedBooks(remote.deletedBooks, {});
+    if (book?.id && (Number(book.uploadedAt) || Date.now()) > (deletedTimestamps[book.id] || 0)) {
+      delete deletedTimestamps[book.id];
+    }
+
     const mergedMap = new Map();
-    for (const b of remote.books) mergedMap.set(b.id, b);
+    for (const b of remote.books) {
+      if (!isBookDeleted(b, deletedTimestamps)) mergedMap.set(b.id, b);
+    }
     for (const b of allCatalogBooks) {
+      if (isBookDeleted(b, deletedTimestamps) && b.id !== book.id) continue;
       const existing = mergedMap.get(b.id);
       mergedMap.set(b.id, catalogBook({ ...mergeBookRecords(existing, b), syncedToGithub: true }));
     }
@@ -383,6 +414,7 @@ export class GitHubDatabase {
         version: 1,
         updatedAt: Date.now(),
         books: Array.from(mergedMap.values()),
+        deletedBooks: deletedTimestamps,
       },
       null,
       2
@@ -415,17 +447,22 @@ export class GitHubDatabase {
   }
 
   /**
-   * Update only library/index.json (for reading progress, bookmarks, title edits).
+   * Update only library/index.json (for reading progress, notes/highlights, bookmarks, flashcards, and offline deletions).
    */
-  async saveIndexCatalogNow(localBooks, commitMessage = 'Përditëso katalogun Libroteka') {
+  async saveIndexCatalogNow(localBooks, commitMessage = 'Përditëso katalogun Libroteka', localDeletedMap = {}) {
     const expectedHead = await this.ensureBranchInitialized();
     const remote = await this.fetchIndex();
+    const deletedTimestamps = mergeDeletedBooks(remote.deletedBooks, localDeletedMap);
+
     const mergedMap = new Map();
-    for (const b of remote.books) mergedMap.set(b.id, b);
+    for (const b of remote.books) {
+      if (!isBookDeleted(b, deletedTimestamps)) mergedMap.set(b.id, b);
+    }
     for (const b of localBooks) {
-      if (b.syncedToGithub) {
+      if (isBookDeleted(b, deletedTimestamps)) continue;
+      if (b.syncedToGithub || mergedMap.has(b.id)) {
         const existing = mergedMap.get(b.id);
-        mergedMap.set(b.id, catalogBook(mergeBookRecords(existing, b)));
+        mergedMap.set(b.id, catalogBook({ ...mergeBookRecords(existing, b), syncedToGithub: true }));
       }
     }
 
@@ -434,31 +471,56 @@ export class GitHubDatabase {
         version: 1,
         updatedAt: Date.now(),
         books: Array.from(mergedMap.values()),
+        deletedBooks: deletedTimestamps,
       },
       null,
       2
     );
 
-    await this.commitFilesAtomically(
-      [{ path: INDEX_PATH, base64: encodeBase64Utf8(indexJson) }],
-      commitMessage,
-      expectedHead
-    );
-    return Array.from(mergedMap.values());
+    const filesToCommit = [{ path: INDEX_PATH, base64: encodeBase64Utf8(indexJson) }];
+
+    // If any book was deleted locally while offline (not yet in remote.deletedBooks or still in remote.books),
+    // sweep its PDF and text JSON files from the Git tree in the same atomic commit!
+    const remoteBookById = new Map(remote.books.map((rb) => [rb.id, rb]));
+    for (const [delId, delInfo] of Object.entries(localDeletedMap || {})) {
+      if (!remote.deletedBooks?.[delId] || remoteBookById.has(delId)) {
+        const rb = remoteBookById.get(delId);
+        const entry = typeof delInfo === 'object' ? delInfo : null;
+        const pPath = rb?.pdfPath || entry?.pdfPath || `library/pdfs/${delId}.pdf`;
+        const tPath = rb?.textPath || entry?.textPath || `library/texts/${delId}.json`;
+        filesToCommit.push({ path: pPath, delete: true });
+        filesToCommit.push({ path: tPath, delete: true });
+      }
+    }
+
+    await this.commitFilesAtomically(filesToCommit, commitMessage, expectedHead);
+    const out = Array.from(mergedMap.values());
+    out.deletedBooks = deletedTimestamps;
+    return out;
   }
 
   /**
-   * Delete a book's PDF, text index, and catalog entry from GitHub atomically.
+   * Delete a book's PDF, text index, and catalog entry from GitHub atomically (works for >1MB PDFs too!).
    */
-  async deleteBookNow(book, remainingCatalogBooks) {
+  async deleteBookNow(book, remainingCatalogBooks, localDeletedMap = {}) {
     const expectedHead = await this.ensureBranchInitialized();
     const remote = await this.fetchIndex();
-    const remaining = remote.books.filter((b) => b.id !== book.id);
-    // Also merge any local progress updates for remaining books
-    const localById = new Map(remainingCatalogBooks.map((b) => [b.id, b]));
+    const now = Math.max(Date.now(), (Number(book?.uploadedAt) || 0) + 1);
+    const deletedTimestamps = mergeDeletedBooks(remote.deletedBooks, {
+      ...localDeletedMap,
+      [book.id]: now,
+    });
+
+    const remoteTarget = remote.books.find((b) => b.id === book.id);
+    const remaining = remote.books.filter((b) => b.id !== book.id && !isBookDeleted(b, deletedTimestamps));
+    const localById = new Map(
+      (remainingCatalogBooks || [])
+        .filter((b) => b.id !== book.id && !isBookDeleted(b, deletedTimestamps))
+        .map((b) => [b.id, b])
+    );
     const updatedBooks = remaining.map((rb) => {
       const lb = localById.get(rb.id);
-      return catalogBook(mergeBookRecords(rb, lb));
+      return catalogBook({ ...mergeBookRecords(rb, lb), syncedToGithub: true });
     });
 
     const indexJson = JSON.stringify(
@@ -466,26 +528,36 @@ export class GitHubDatabase {
         version: 1,
         updatedAt: Date.now(),
         books: updatedBooks,
+        deletedBooks: deletedTimestamps,
       },
       null,
       2
     );
 
-    // Only delete files that actually exist remotely
     const filesToCommit = [{ path: INDEX_PATH, base64: encodeBase64Utf8(indexJson) }];
 
-    const pdfPath = book.pdfPath || `library/pdfs/${book.id}.pdf`;
-    const textPath = book.textPath || `library/texts/${book.id}.json`;
-
-    // Check existence before deleting so Git tree creation never fails on missing path
-    const [pdfCheck, textCheck] = await Promise.all([
-      this.fileExists(pdfPath),
-      this.fileExists(textPath),
-    ]);
-    if (pdfCheck) filesToCommit.push({ path: pdfPath, delete: true });
-    if (textCheck) filesToCommit.push({ path: textPath, delete: true });
+    // Queue PDF & text JSON removal for the deleted book AND any pending deletedBooks tombstones;
+    // commitFilesAtomically checks the recursive Git tree so large (>1MB) PDFs are 100% deleted!
+    const pushDeletePaths = (id, pdfP, textP) => {
+      filesToCommit.push({ path: pdfP || `library/pdfs/${id}.pdf`, delete: true });
+      filesToCommit.push({ path: textP || `library/texts/${id}.json`, delete: true });
+    };
+    pushDeletePaths(
+      book.id,
+      book.pdfPath || remoteTarget?.pdfPath,
+      book.textPath || remoteTarget?.textPath
+    );
+    for (const [delId, delInfo] of Object.entries(localDeletedMap || {})) {
+      if (delId === book.id) continue;
+      const entry = typeof delInfo === 'object' ? delInfo : null;
+      pushDeletePaths(delId, entry?.pdfPath, entry?.textPath);
+    }
+    for (const delId of Object.keys(deletedTimestamps)) {
+      pushDeletePaths(delId, null, null);
+    }
 
     await this.commitFilesAtomically(filesToCommit, `Fshi librin: ${book.title}`, expectedHead);
+    return { books: updatedBooks, deletedBooks: deletedTimestamps };
   }
 
   async fileExists(filePath) {

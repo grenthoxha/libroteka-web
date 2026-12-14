@@ -10,10 +10,11 @@
  *  - Fullscreen Reader Pro, Split-Screen, Flashcards, Quote Cards & GitHub DB Sync
  */
 
-import { storage } from './storage.js?v=52';
-import { APP_VERSION } from './app-version.js?v=60';
-import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=60';
-import { GitHubDatabase } from './github-db.js?v=60';
+import { storage } from './storage.js?v=61';
+import { isBookDeleted } from './notes-sync.js?v=61';
+import { APP_VERSION } from './app-version.js?v=61';
+import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=61';
+import { GitHubDatabase } from './github-db.js?v=61';
 import {
   searchAllBooks,
   escapeHtml,
@@ -21,12 +22,12 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=60';
+import { BookReader } from './reader.js?v=61';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
   coalesceContinuousHighlights,
-} from './reader-extras.js?v=60';
+} from './reader-extras.js?v=61';
 import { FlashcardsManager } from './flashcards.js';
 import { QuoteCardStudio } from './quote-card.js';
 import { SplitComparisonReader } from './split-reader.js';
@@ -551,6 +552,17 @@ function renderGlobalNotesList(book) {
       if (await openBookInReader(noteBook, { page: h.page || 1 }) === false) return;
       reader.openNoteModal('', h.id, h);
     });
+    card.tabIndex = 0;
+    card.addEventListener('keydown', async (e) => {
+      if (e.key === 'Delete' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        try {
+          await deleteBookHighlights(noteBook.id, h.mergedIds?.length ? h.mergedIds : [h.id]);
+        } catch (err) {
+          notify(`Shënimi nuk u fshi: ${err.message}`, 'error');
+        }
+      }
+    });
     card.querySelector('[data-act="del"]').addEventListener('click', async () => {
       try {
         await deleteBookHighlights(noteBook.id, h.mergedIds?.length ? h.mergedIds : [h.id]);
@@ -1006,6 +1018,13 @@ function renderLibrary() {
       if (el.globalSearchInput.value.trim()) executeGlobalSearch();
     });
 
+    card.tabIndex = 0;
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Delete' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        handleDeleteBook(book);
+      }
+    });
     card.querySelector('[data-action="edit"]').addEventListener('click', () => openEditModal(book));
     card.querySelector('[data-action="delete"]').addEventListener('click', () => handleDeleteBook(book));
 
@@ -1347,29 +1366,41 @@ async function handleSaveBookEdit(e) {
 }
 
 async function handleDeleteBook(book) {
-  const scopeText =
-    githubDb.isConfigured() && book.syncedToGithub
-      ? 'nga kjo pajisje dhe nga biblioteka cloud'
-      : 'nga kjo pajisje';
+  const scopeText = githubDb.isConfigured()
+    ? 'nga kjo pajisje dhe nga GitHub'
+    : 'nga kjo pajisje';
   if (!window.confirm(`A je i sigurt që dëshiron ta fshish "${book.title}" ${scopeText}?`)) return;
 
+  // Record deletion tombstone immediately so in-flight syncs or other devices never resurrect this book!
+  storage.markBookDeleted(book);
   await storage.deleteBookLocal(book.id);
   state.books = state.books.filter((b) => b.id !== book.id);
   state.textsById.delete(book.id);
+  state.noteUndo = state.noteUndo.filter((u) => u.bookId !== book.id);
+  if (reader?.book?.id === book.id && !document.getElementById('readerOverlay')?.hidden) {
+    reader.close();
+  }
   await refreshOfflineSummary();
   renderLibrary();
   populateSearchScopeSelect();
   updateFlashcardBadge();
+  if (state.currentView === 'notes') renderGlobalNotesView();
+  if (state.currentView === 'flashcards') flashcardsManager?.renderGlobalView();
+  if (el.globalSearchInput?.value.trim()) executeGlobalSearch();
 
-  if (githubDb.isConfigured() && book.syncedToGithub) {
+  if (githubDb.isConfigured()) {
     try {
-      setSyncStatusVisual('syncing');
-      await githubDb.deleteBook(book, state.books);
+      setSyncStatusVisual('syncing', `Duke fshirë "${book.title}" nga GitHub...`);
+      const res = await githubDb.deleteBook(book, state.books, storage.getDeletedBooks());
+      if (res?.deletedBooks) storage.mergeDeletedBooks(res.deletedBooks);
       setSyncStatusVisual('connected', `Lidhur: ${githubDb.owner}/${githubDb.repo}`);
       notify(`"${book.title}" u fshi edhe nga GitHub.`, 'success');
     } catch (err) {
-      setSyncStatusVisual('error');
-      notify(`U fshi lokalisht, por fshirja nga GitHub dështoi: ${err.message}`, 'error');
+      setSyncStatusVisual('error', `Fshirja në GitHub në pritje: ${err.message}`);
+      scheduleCatalogGitHubSync(`Fshi librin: ${book.title}`, state.syncRetryDelay || 5000, {
+        forceSync: true,
+      });
+      notify(`U fshi lokalisht; fshirja në GitHub do të kryhet sapo të ketë lidhje: ${err.message}`, 'error');
     }
   } else {
     notify(`"${book.title}" u fshi.`, 'info');
@@ -1565,7 +1596,7 @@ async function saveBookHighlights(bookId, highlights) {
   return applySavedHighlights(bookId, saved);
 }
 
-function applySavedHighlights(bookId, saved) {
+function applySavedHighlights(bookId, saved, { forceSync = false } = {}) {
   const book = state.books.find((item) => item.id === bookId);
   if (book) {
     Object.assign(book, saved);
@@ -1574,7 +1605,11 @@ function applySavedHighlights(bookId, saved) {
   if (reader?.book?.id === bookId) refreshReaderNotes(book || saved);
   updateFlashcardBadge();
   if (state.currentView === 'notes') renderGlobalNotesView();
-  scheduleCatalogGitHubSync('Përditëso shënimet dhe nënvizimet');
+  scheduleCatalogGitHubSync(
+    forceSync ? 'Fshi shënimin në GitHub' : 'Përditëso shënimet dhe nënvizimet',
+    forceSync ? 150 : 800,
+    { forceSync }
+  );
   return saved;
 }
 
@@ -1634,15 +1669,19 @@ function renderNoteUndoActions() {
 
 async function deleteBookHighlights(bookId, ids) {
   const { book, removed } = await storage.removeBookHighlights(bookId, ids);
-  applySavedHighlights(bookId, book);
+  applySavedHighlights(bookId, book, { forceSync: removed.length > 0 });
   if (!removed.length) return;
   state.noteUndo.push({ id: `${Date.now()}-${Math.random()}`, bookId, title: book.title, removed });
   renderNoteUndoActions();
 }
 
-function scheduleCatalogGitHubSync(message = 'Përditëso katalogun Libroteka', delay = 800) {
+function scheduleCatalogGitHubSync(
+  message = 'Përditëso katalogun Libroteka',
+  delay = 800,
+  { forceSync = false } = {}
+) {
   updateNotesSyncStatus();
-  if (!githubDb.isConfigured() || !state.settings.github.autoSync) return;
+  if (!githubDb.isConfigured() || (!state.settings.github.autoSync && !forceSync)) return;
   clearTimeout(state.progressSyncTimer);
   state.progressSyncTimer = setTimeout(() => syncWithGitHub({ silent: true }), delay);
 }
@@ -1726,14 +1765,38 @@ async function syncWithGitHub({ silent = false } = {}) {
     if (!silent) setSyncLog(`U lidh me ${repoInfo.fullName}. Duke sinkronizuar katalogun...`);
 
     const remote = await githubDb.fetchIndex();
-    const remoteMap = new Map(remote.books.map((b) => [b.id, b]));
-    const localMap = new Map(state.books.map((b) => [b.id, b]));
+    storage.mergeDeletedBooks(remote.deletedBooks);
+    const initialDeletedTs = storage.getDeletedBooksTimestamps();
+
+    // Remove any local books that were deleted on GitHub / another device
+    for (const lBook of [...state.books]) {
+      if (isBookDeleted(lBook, initialDeletedTs)) {
+        await storage.deleteBookLocal(lBook.id);
+        state.books = state.books.filter((b) => b.id !== lBook.id);
+        state.textsById.delete(lBook.id);
+        if (reader?.book?.id === lBook.id && !document.getElementById('readerOverlay')?.hidden) {
+          reader.close();
+        }
+      }
+    }
+
+    const remoteMap = new Map(
+      remote.books.filter((b) => !isBookDeleted(b, initialDeletedTs)).map((b) => [b.id, b])
+    );
+    const localMap = new Map(
+      state.books.filter((b) => !isBookDeleted(b, initialDeletedTs)).map((b) => [b.id, b])
+    );
 
     let downloadedTexts = 0;
     let uploadedBooks = 0;
 
     for (const rBook of remote.books) {
+      if (isBookDeleted(rBook, storage.getDeletedBooksTimestamps())) continue;
       const merged = await storage.mergeRemoteBook({ ...rBook, syncedToGithub: true });
+      if (isBookDeleted(merged, storage.getDeletedBooksTimestamps())) {
+        await storage.deleteBookLocal(merged.id);
+        continue;
+      }
       localMap.set(merged.id, merged);
       const current = state.books.find((book) => book.id === merged.id);
       if (current) Object.assign(current, merged);
@@ -1751,9 +1814,10 @@ async function syncWithGitHub({ silent = false } = {}) {
     }
 
     const unsyncedLocal = Array.from(localMap.values()).filter(
-      (b) => !b.syncedToGithub && !remoteMap.has(b.id)
+      (b) => !b.syncedToGithub && !remoteMap.has(b.id) && !isBookDeleted(b, storage.getDeletedBooksTimestamps())
     );
     for (const lBook of unsyncedLocal) {
+      if (isBookDeleted(lBook, storage.getDeletedBooksTimestamps())) continue;
       const pdfBuf = await storage.getPdfData(lBook.id);
       const textPages = state.textsById.get(lBook.id) || [];
       if (!pdfBuf) continue;
@@ -1763,18 +1827,33 @@ async function syncWithGitHub({ silent = false } = {}) {
         lBook,
         textPages,
         pdfBuf,
-        Array.from(localMap.values())
+        Array.from(localMap.values()).filter((b) => !isBookDeleted(b, storage.getDeletedBooksTimestamps()))
       );
       await storage.mergeRemoteBook(synced);
       localMap.set(synced.id, synced);
       uploadedBooks++;
     }
 
-    // Always send local catalog changes, including edits made while offline or before a restart.
-    const snapshot = await storage.getAllBooks();
+    // Always send local catalog changes (and sweep any offline-deleted books on GitHub!).
+    const liveDeletedTs = storage.getDeletedBooksTimestamps();
+    const rawSnapshot = await storage.getAllBooks();
+    const snapshot = [];
+    for (const book of rawSnapshot) {
+      if (isBookDeleted(book, liveDeletedTs)) {
+        await storage.deleteBookLocal(book.id);
+      } else {
+        snapshot.push(book);
+      }
+    }
     const acknowledged = new Map(snapshot.map((book) => [book.id, book.notesSyncPending]));
-    const committed = await githubDb.saveIndexCatalog(snapshot);
+    const committed = await githubDb.saveIndexCatalog(
+      snapshot,
+      'Përditëso katalogun Libroteka',
+      storage.getDeletedBooks()
+    );
+    if (committed?.deletedBooks) storage.mergeDeletedBooks(committed.deletedBooks);
     for (const book of committed) {
+      if (isBookDeleted(book, storage.getDeletedBooksTimestamps())) continue;
       await storage.mergeRemoteBook(book, acknowledged.get(book.id));
     }
     await loadLocalLibrary();
@@ -2113,15 +2192,22 @@ async function init() {
     onSaveBookFlashcards: async (bookId, nextCards) => {
       const book = state.books.find((b) => b.id === bookId);
       if (!book) return;
+      const wasDeleted = (nextCards?.length || 0) < (book.flashcards?.length || 0);
       book.flashcards = nextCards;
-      book.updatedAt = Date.now();
+      const now = Date.now();
+      book.updatedAt = now;
+      book.flashcardsUpdatedAt = now;
       await storage.saveBook(book);
       updateFlashcardBadge();
       if (reader && reader.book?.id === bookId) {
         reader.book.flashcards = nextCards;
         reader.renderFlashcardsDrawer();
       }
-      scheduleCatalogGitHubSync('Përditëso kartelat e studimit');
+      scheduleCatalogGitHubSync(
+        wasDeleted ? 'Fshi kartelën në GitHub' : 'Përditëso kartelat e studimit',
+        wasDeleted ? 150 : 800,
+        { forceSync: wasDeleted }
+      );
     },
     onJumpToBookPage: (bookId, page) => {
       const book = state.books.find((b) => b.id === bookId);
@@ -2168,10 +2254,20 @@ async function init() {
     onBookmarksChange: async (bookId, bookmarks) => {
       const book = state.books.find((b) => b.id === bookId);
       if (!book) return;
+      const wasDeleted = (bookmarks?.length || 0) < (book.bookmarks?.length || 0);
       book.bookmarks = bookmarks;
-      book.updatedAt = Date.now();
+      const now = Date.now();
+      book.updatedAt = now;
+      book.bookmarksUpdatedAt = now;
       await storage.saveBook(book);
-      scheduleCatalogGitHubSync('Përditëso faqerojtësit');
+      scheduleCatalogGitHubSync(
+        wasDeleted ? 'Fshi faqerojtësin në GitHub' : 'Përditëso faqerojtësit',
+        wasDeleted ? 150 : 800,
+        { forceSync: wasDeleted }
+      );
+    },
+    onDeleteFlashcard: async (bookId, cardId) => {
+      await flashcardsManager?.deleteCard(bookId, cardId);
     },
     onHighlightsChange: saveBookHighlights,
     onDeleteHighlights: deleteBookHighlights,

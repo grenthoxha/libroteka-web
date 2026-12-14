@@ -9,7 +9,7 @@
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
 import { findMatchesInPage } from './search-engine.js';
-import { fragmentSeparator } from './pdf-text-utils.js?v=60';
+import { fragmentSeparator } from './pdf-text-utils.js?v=61';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   '../vendor/pdfjs/pdf.worker.min.mjs',

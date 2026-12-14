@@ -29,12 +29,48 @@ export function applyHighlightChanges(book, highlights, now = Date.now()) {
   };
 }
 
+export function mergeDeletedBooks(remoteDeleted = {}, localDeleted = {}) {
+  const out = {};
+  for (const [id, val] of Object.entries(remoteDeleted || {})) {
+    const t = typeof val === 'object' ? timestamp(val?.deletedAt) : timestamp(val);
+    if (id && t > 0) out[id] = Math.max(timestamp(out[id]), t);
+  }
+  for (const [id, val] of Object.entries(localDeleted || {})) {
+    const t = typeof val === 'object' ? timestamp(val?.deletedAt) : timestamp(val);
+    if (id && t > 0) out[id] = Math.max(timestamp(out[id]), t);
+  }
+  return out;
+}
+
+export function isBookDeleted(book, deletedBooksMap = {}) {
+  if (!book?.id || !deletedBooksMap) return false;
+  const entry = deletedBooksMap[book.id];
+  const delAt = typeof entry === 'object' ? timestamp(entry?.deletedAt) : timestamp(entry);
+  if (!delAt) return false;
+  return delAt >= timestamp(book.uploadedAt || 0);
+}
+
 export function mergeBookRecords(remote, local) {
   if (!remote) return { ...local };
   if (!local) return catalogBook(remote);
   const latest = timestamp(local.updatedAt) >= timestamp(remote.updatedAt) ? local : remote;
   const merged = { ...remote, ...local, ...latest };
   merged.syncedToGithub = Boolean(remote.syncedToGithub || local.syncedToGithub);
+
+  const localBmTime = timestamp(local.bookmarksUpdatedAt || local.updatedAt);
+  const remoteBmTime = timestamp(remote.bookmarksUpdatedAt || remote.updatedAt);
+  const bmSource = localBmTime >= remoteBmTime ? local : remote;
+  merged.bookmarks = Array.isArray(bmSource.bookmarks) ? bmSource.bookmarks : [];
+  const maxBmTime = Math.max(timestamp(local.bookmarksUpdatedAt), timestamp(remote.bookmarksUpdatedAt));
+  if (maxBmTime > 0) merged.bookmarksUpdatedAt = maxBmTime;
+
+  const localFcTime = timestamp(local.flashcardsUpdatedAt || local.updatedAt);
+  const remoteFcTime = timestamp(remote.flashcardsUpdatedAt || remote.updatedAt);
+  const fcSource = localFcTime >= remoteFcTime ? local : remote;
+  merged.flashcards = Array.isArray(fcSource.flashcards) ? fcSource.flashcards : [];
+  const maxFcTime = Math.max(timestamp(local.flashcardsUpdatedAt), timestamp(remote.flashcardsUpdatedAt));
+  if (maxFcTime > 0) merged.flashcardsUpdatedAt = maxFcTime;
+
   const deleted = { ...(remote.deletedHighlights || {}) };
   for (const [id, time] of Object.entries(local.deletedHighlights || {})) {
     deleted[id] = Math.max(timestamp(deleted[id]), timestamp(time));

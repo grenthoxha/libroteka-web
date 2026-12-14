@@ -20,8 +20,8 @@
  */
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
-import { storage } from './storage.js?v=52';
-import { fragmentSeparator, findOriginalPageFont } from './pdf-text-utils.js?v=60';
+import { storage } from './storage.js?v=61';
+import { fragmentSeparator, findOriginalPageFont } from './pdf-text-utils.js?v=61';
 
 const BUILTIN_FONTS = {
   sans: {
@@ -430,8 +430,15 @@ const autoFontBytesCache = new Map(); // key: "slug:weight:style:subset" -> { by
 const autoFontPending = new Map();
 const failedAutoFonts = new Set();
 
+function stripPdfSubsetPrefix(name) {
+  return String(name || '')
+    .replace(/#([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/^[A-Z]{6}(?:\+|_|(?=[0-9]|[A-Z][a-z]))/, '')
+    .trim();
+}
+
 function parseFontNameToSourceSpec(cleanBase) {
-  const raw = String(cleanBase || '').replace(/^[A-Z]{6}\+/, '').trim();
+  const raw = stripPdfSubsetPrefix(cleanBase);
   if (!raw || /^g_d\d+_f\d+$/i.test(raw)) return null;
 
   // PDF subset ids like "NotoSerif-Regular-6703" are not part of the real family name or weight.
@@ -618,7 +625,7 @@ function detectFontProfile(fontName, styles, pdfPageObj = null) {
   }
 
   const realPdfName = String(fontObj?.name || '').trim();
-  const cleanName = realPdfName.replace(/^[A-Z]{6}\+/, '');
+  const cleanName = stripPdfSubsetPrefix(realPdfName);
   const styleFamily = String(styles?.[fontName]?.fontFamily || '');
   const raw = `${cleanName} ${styleFamily} ${fontName || ''}`.toLowerCase();
 
@@ -1056,7 +1063,7 @@ function inspectPageFonts(pdfPage, PDFLib, fontkit = null) {
       const subtype = String(subtypeObj || '').replace(/^\//, '');
       const baseFontObj = fDict.lookup(PDFLib.PDFName.of('BaseFont'));
       const rawBase = baseFontObj?.decodeText?.() || String(baseFontObj || '').replace(/^\//, '');
-      const cleanBase = rawBase.replace(/^[A-Z]{6}\+/, '');
+      const cleanBase = stripPdfSubsetPrefix(rawBase);
 
       let descriptor = fDict.lookup(PDFLib.PDFName.of('FontDescriptor'));
       let cidToGidBytes = null;
