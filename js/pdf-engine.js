@@ -9,7 +9,7 @@
 
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
 import { findMatchesInPage } from './search-engine.js';
-import { fragmentSeparator } from './pdf-text-utils.js?v=53';
+import { fragmentSeparator } from './pdf-text-utils.js?v=60';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   '../vendor/pdfjs/pdf.worker.min.mjs',
@@ -637,8 +637,8 @@ export function filterOccludedTextContent(textContent, viewport, canvas = null, 
       if (Math.abs(a.baselineY - b.baselineY) > yTol) continue;
       const bW = Math.max(1, b.right - b.left);
       const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
-      const minW = Math.max(8, Math.min(aW, bW));
-      if (xOverlap / minW >= 0.42) {
+      const minW = Math.max(4, Math.min(aW, bW));
+      if (xOverlap / minW >= 0.42 || (bW >= 8 && aW > 0 && xOverlap / aW >= 0.8)) {
         for (const k of a.indices) occludedIndices.add(k);
         break;
       }

@@ -11,7 +11,7 @@
  * Extract Table of Contents (Kapitujt) from a PDFDocumentProxy.
  * Returns flat array: Array<{ title: string, page: number, depth: number }>
  */
-import { cleanQuoteText } from './pdf-text-utils.js?v=53';
+import { cleanQuoteText } from './pdf-text-utils.js?v=60';
 
 export async function extractPdfOutline(pdfDoc) {
   if (!pdfDoc) return [];

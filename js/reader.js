@@ -19,7 +19,7 @@ import {
   renderPdfTextLayer,
   filterOccludedTextContent,
   reconstructPageText,
-} from './pdf-engine.js?v=59';
+} from './pdf-engine.js?v=60';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -39,13 +39,13 @@ import {
   appendNotesSummaryToBookPdf,
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
-} from './reader-extras.js?v=53';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=59';
+} from './reader-extras.js?v=60';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=60';
 import {
   mergeMarkerFragments,
   orderPdfWordBoxes,
   joinOrderedWordBoxes,
-} from './pdf-text-utils.js?v=53';
+} from './pdf-text-utils.js?v=60';
 import { storage } from './storage.js?v=52';
 
 const PDF_THEMES = ['normal', 'sepia', 'dark'];

@@ -11,9 +11,9 @@
  */
 
 import { storage } from './storage.js?v=52';
-import { APP_VERSION } from './app-version.js?v=59';
-import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=59';
-import { GitHubDatabase } from './github-db.js?v=59';
+import { APP_VERSION } from './app-version.js?v=60';
+import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=60';
+import { GitHubDatabase } from './github-db.js?v=60';
 import {
   searchAllBooks,
   escapeHtml,
@@ -21,12 +21,12 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=59';
+import { BookReader } from './reader.js?v=60';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
   coalesceContinuousHighlights,
-} from './reader-extras.js?v=53';
+} from './reader-extras.js?v=60';
 import { FlashcardsManager } from './flashcards.js';
 import { QuoteCardStudio } from './quote-card.js';
 import { SplitComparisonReader } from './split-reader.js';

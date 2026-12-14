@@ -311,14 +311,30 @@ export function joinOrderedWordBoxes(selectedWords) {
 }
 
 export function findOriginalPageFont(fonts, profile = {}) {
-  const normalized = String(profile.cleanName || '').replace(/[-_](Identity-[HV]|WinAnsi|MacRoman)$/i, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const exact = fonts.find((font) =>
-    (normalized && font.normKey === normalized) ||
-    (profile.realPdfName && font.rawBase === profile.realPdfName)
-  );
+  const normalized = String(profile.cleanName || '')
+    .replace(/[-_]\d{3,}$/, '')
+    .replace(/[-_](Identity-[HV]|WinAnsi|MacRoman)$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  const exact = fonts.find((font) => {
+    const fNorm = String(font.normKey || '').replace(/\d{3,}$/, '');
+    return (
+      (normalized && (font.normKey === normalized || fNorm === normalized)) ||
+      (profile.realPdfName && font.rawBase === profile.realPdfName)
+    );
+  });
   if (exact) return exact;
-  // A matching style alone cannot identify one font among several different families.
-  if (normalized || fonts.length !== 1) return null;
-  const only = fonts[0];
-  return ['isMono', 'isSerif', 'isBold', 'isItalic'].every((key) => Boolean(only[key]) === Boolean(profile[key])) ? only : null;
+  if (normalized) return null;
+  const styleMatches = fonts.filter((f) =>
+    ['isMono', 'isSerif', 'isBold', 'isItalic'].every((key) => Boolean(f[key]) === Boolean(profile[key]))
+  );
+  if (styleMatches.length === 1) return styleMatches[0];
+  if (styleMatches.length > 1) {
+    const fam = (s) => String(s || '').replace(/\d{3,}$/, '').replace(/(regular|bold|italic|oblique|roman|book|medium)$/i, '');
+    const firstFam = fam(styleMatches[0].normKey);
+    if (firstFam && styleMatches.every((m) => fam(m.normKey) === firstFam)) {
+      return styleMatches[0];
+    }
+  }
+  return null;
 }
