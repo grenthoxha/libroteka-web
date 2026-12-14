@@ -248,7 +248,8 @@ export async function processPdfFile(file, onProgress = () => {}, overrides = nu
 
   for (let p = 1; p <= pageCount; p++) {
     const page = await pdfDoc.getPage(p);
-    const textContent = await page.getTextContent();
+    const vp1 = page.getViewport({ scale: 1 });
+    const textContent = filterOccludedTextContent(await page.getTextContent(), vp1);
     const text = reconstructPageText(textContent);
     totalChars += text.length;
     pages.push({ page: p, text });
@@ -392,13 +393,21 @@ export async function renderPdfPage(pdfDoc, pageNum, canvas, options = {}) {
     ctx.fillRect(0, 0, viewport.width, viewport.height);
 
     await page.render({ canvasContext: ctx, viewport }).promise;
-    const textContent = await page.getTextContent();
+    const rawTextContent = await page.getTextContent();
+    const cropTransform = {
+      offsetX: 0,
+      offsetY: 0,
+      scaleRatio: 1,
+      displayWidth: viewport.width,
+      displayHeight: viewport.height,
+    };
+    const textContent = filterOccludedTextContent(rawTextContent, viewport, canvas, cropTransform);
 
     return {
       page,
       viewport,
       textContent,
-      cropTransform: { offsetX: 0, offsetY: 0, scaleRatio: 1, displayWidth: viewport.width, displayHeight: viewport.height },
+      cropTransform,
     };
   }
 
@@ -455,20 +464,22 @@ export async function renderPdfPage(pdfDoc, pageNum, canvas, options = {}) {
   // Translate canvas context so PDF.js draws ONLY the cropped/split region crisp at full HiDPI!
   ctx.translate(-cropCssX, -cropCssY);
   await page.render({ canvasContext: ctx, viewport: fullVp }).promise;
-  const textContent = await page.getTextContent();
+  const rawTextContent = await page.getTextContent();
+  const cropTransform = {
+    offsetX: cropCssX,
+    offsetY: cropCssY,
+    scaleRatio: 1,
+    displayWidth: cropCssW,
+    displayHeight: cropCssH,
+  };
+  const textContent = filterOccludedTextContent(rawTextContent, fullVp, canvas, cropTransform);
 
   return {
     page,
     viewport: fullVp,
     textContent,
     effectiveScale,
-    cropTransform: {
-      offsetX: cropCssX,
-      offsetY: cropCssY,
-      scaleRatio: 1,
-      displayWidth: cropCssW,
-      displayHeight: cropCssH,
-    },
+    cropTransform,
   };
 }
 
@@ -552,13 +563,21 @@ function measureExactCharRange(str, startChar, endChar, cssFont, totalWidth) {
  * the exact letters with font-calibrated proportional widths!
  */
 /**
- * Filter out white-out-covered old text items left behind in PDF streams after direct PDF edits
- * (PDF painter's algorithm: later text lines drawn over earlier lines at the same coordinates replace them!).
+ * Filter out white-out-covered old text items left behind in PDF streams after direct PDF edits:
+ *  1) PDF painter's algorithm: later text lines drawn over earlier lines at the same coordinates replace them.
+ *  2) Canvas white-out check: when `canvas` is supplied after `page.render()`, any remaining text item whose
+ *     rendered glyph core was completely wiped flat by a solid cover rectangle (`drawRectangle`) is also removed.
  */
-export function filterOccludedTextContent(textContent, viewport) {
+export function filterOccludedTextContent(textContent, viewport, canvas = null, cropTransform = null) {
   if (!textContent?.items?.length || !viewport) return textContent;
+  if (textContent._occludedFiltered && (!canvas || textContent._occludedCanvasChecked)) {
+    return textContent;
+  }
   const rawItems = textContent.items;
   const lineGroups = [];
+  const itemMetrics = new Map();
+  const isCombiningMarkOnly = (s) =>
+    /^[\s\u0300-\u036f\u064b-\u065f\u0670\u06d6-\u06ed¨´`^~¸]+$/.test(s);
 
   for (let idx = 0; idx < rawItems.length; idx++) {
     const it = rawItems[idx];
@@ -567,14 +586,22 @@ export function filterOccludedTextContent(textContent, viewport) {
     const fontH = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
     const left = tx[4];
     const baselineY = tx[5];
-    const width = Math.max((it.width || 0) * viewport.scale, it.str.trim() ? fontH * 0.35 : 0);
+    const hasText = Boolean(it.str.trim());
+    const width = Math.max((it.width || 0) * viewport.scale, hasText ? fontH * 0.35 : 0);
+    const canOcclude = hasText && !isCombiningMarkOnly(it.str);
+    if (hasText) {
+      itemMetrics.set(idx, { left, right: left + width, baselineY, fontH });
+    }
 
     const prev = lineGroups[lineGroups.length - 1];
+    const prevW = prev ? Math.max(0, prev.right - prev.left) : 0;
+    const maxFH = prev ? Math.max(prev.fontH, fontH) : fontH;
     const sameLine =
       prev &&
       Math.abs(prev.baselineY - baselineY) <= Math.min(prev.fontH, fontH) * 0.28 &&
-      left - prev.right < Math.max(prev.fontH, fontH) * 2.2 &&
-      left >= prev.left - 3;
+      left - prev.right < maxFH * 2.2 &&
+      left > prev.left + Math.min(2, prevW * 0.45) &&
+      left >= prev.right - Math.min(maxFH * 0.28, prevW * 0.35);
 
     if (sameLine) {
       prev.indices.push(idx);
@@ -582,7 +609,8 @@ export function filterOccludedTextContent(textContent, viewport) {
       prev.right = Math.max(prev.right, left + width);
       prev.fontH = Math.max(prev.fontH, fontH);
       prev.maxOrder = idx;
-      prev.hasText = prev.hasText || Boolean(it.str.trim());
+      prev.hasText = prev.hasText || hasText;
+      prev.canOcclude = prev.canOcclude || canOcclude;
     } else {
       lineGroups.push({
         indices: [idx],
@@ -591,7 +619,8 @@ export function filterOccludedTextContent(textContent, viewport) {
         baselineY,
         fontH,
         maxOrder: idx,
-        hasText: Boolean(it.str.trim()),
+        hasText,
+        canOcclude,
       });
     }
   }
@@ -603,7 +632,7 @@ export function filterOccludedTextContent(textContent, viewport) {
     const aW = Math.max(1, a.right - a.left);
     for (let j = i + 1; j < lineGroups.length; j++) {
       const b = lineGroups[j];
-      if (!b.hasText || b.maxOrder <= a.maxOrder) continue;
+      if (!b.canOcclude || b.maxOrder <= a.maxOrder) continue;
       const yTol = Math.max(a.fontH, b.fontH) * 0.6;
       if (Math.abs(a.baselineY - b.baselineY) > yTol) continue;
       const bW = Math.max(1, b.right - b.left);
@@ -616,11 +645,124 @@ export function filterOccludedTextContent(textContent, viewport) {
     }
   }
 
-  if (!occludedIndices.size) return textContent;
-  return {
-    ...textContent,
-    items: rawItems.filter((_, idx) => !occludedIndices.has(idx)),
-  };
+  // Rendered-canvas white-out check: catch shortened/erased lines covered by flat drawRectangle()
+  if (canvas && canvas.width > 4 && canvas.height > 4 && itemMetrics.size > 0) {
+    try {
+      const cw = canvas.width;
+      const ch = canvas.height;
+      const offX = cropTransform?.offsetX || 0;
+      const offY = cropTransform?.offsetY || 0;
+      const dispW = cropTransform?.displayWidth || viewport.width;
+      const dispH = cropTransform?.displayHeight || viewport.height;
+      if (dispW > 4 && dispH > 4) {
+        const sx = cw / dispW;
+        const sy = ch / dispH;
+        const candidates = [];
+        let uX0 = cw;
+        let uY0 = ch;
+        let uX1 = 0;
+        let uY1 = 0;
+
+        for (const [idx, m] of itemMetrics.entries()) {
+          if (occludedIndices.has(idx)) continue;
+          let x0 = Math.max(0, Math.floor((m.left - offX) * sx));
+          let x1 = Math.min(cw, Math.ceil((m.right - offX) * sx));
+          if (x1 - x0 < 4) {
+            x0 = Math.max(0, x0 - 1);
+            x1 = Math.min(cw, x1 + 1);
+          }
+          const y0 = Math.max(0, Math.floor((m.baselineY - m.fontH * 0.76 - offY) * sy));
+          const y1 = Math.min(ch, Math.ceil((m.baselineY + m.fontH * 0.16 - offY) * sy));
+          if (x1 - x0 < 3 || y1 - y0 < 3) continue;
+          candidates.push({ idx, x0, y0, x1, y1 });
+          if (x0 < uX0) uX0 = x0;
+          if (y0 < uY0) uY0 = y0;
+          if (x1 > uX1) uX1 = x1;
+          if (y1 > uY1) uY1 = y1;
+        }
+
+        if (candidates.length && uX1 > uX0 && uY1 > uY0) {
+          const ctx2d = canvas.getContext('2d');
+          const uW = uX1 - uX0;
+          const uH = uY1 - uY0;
+          const img = ctx2d.getImageData(uX0, uY0, uW, uH).data;
+          const rs = [];
+          const gs = [];
+          const bs = [];
+
+          for (const c of candidates) {
+            const pw = c.x1 - c.x0;
+            const ph = c.y1 - c.y0;
+            rs.length = 0;
+            gs.length = 0;
+            bs.length = 0;
+            const gxStep = Math.max(1, Math.floor(pw / 7));
+            const gyStep = Math.max(1, Math.floor(ph / 7));
+            for (let py = c.y0; py < c.y1; py += gyStep) {
+              const rowBase = (py - uY0) * uW;
+              for (let px = c.x0; px < c.x1; px += gxStep) {
+                const p = (rowBase + (px - uX0)) * 4;
+                rs.push(img[p]);
+                gs.push(img[p + 1]);
+                bs.push(img[p + 2]);
+              }
+            }
+            if (rs.length < 4) continue;
+            rs.sort((u, v) => u - v);
+            gs.sort((u, v) => u - v);
+            bs.sort((u, v) => u - v);
+            const mid = rs.length >> 1;
+            const bgR = rs[mid];
+            const bgG = gs[mid];
+            const bgB = bs[mid];
+
+            const stepX = pw < 240 ? 1 : 2;
+            const maxAllowedInk = pw < 40 ? 0 : Math.floor(((pw / stepX) * ph) * 0.0015);
+            let total = 0;
+            let ink = 0;
+            let visible = false;
+
+            for (let py = c.y0; py < c.y1 && !visible; py++) {
+              const rowBase = (py - uY0) * uW;
+              for (let px = c.x0; px < c.x1; px += stepX) {
+                total++;
+                const p = (rowBase + (px - uX0)) * 4;
+                if (
+                  Math.abs(img[p] - bgR) > 12 ||
+                  Math.abs(img[p + 1] - bgG) > 12 ||
+                  Math.abs(img[p + 2] - bgB) > 12
+                ) {
+                  ink++;
+                  if (ink > maxAllowedInk) {
+                    visible = true;
+                    break;
+                  }
+                }
+              }
+            }
+
+            if (!visible && total >= 9) {
+              occludedIndices.add(c.idx);
+            }
+          }
+        }
+      }
+    } catch {
+      // Canvas readback unavailable; rely on painter's-order text occlusion
+    }
+  }
+
+  const out = occludedIndices.size
+    ? {
+        ...textContent,
+        items: rawItems.filter((_, idx) => !occludedIndices.has(idx)),
+      }
+    : { ...textContent };
+  Object.defineProperty(out, '_occludedFiltered', { value: true, enumerable: false });
+  if (canvas) {
+    Object.defineProperty(out, '_occludedCanvasChecked', { value: true, enumerable: false });
+  }
+  return out;
 }
 
 export function computePdfHighlightRects(

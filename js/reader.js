@@ -19,7 +19,7 @@ import {
   renderPdfTextLayer,
   filterOccludedTextContent,
   reconstructPageText,
-} from './pdf-engine.js?v=54';
+} from './pdf-engine.js?v=59';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -40,7 +40,7 @@ import {
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
 } from './reader-extras.js?v=53';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=54';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=59';
 import {
   mergeMarkerFragments,
   orderPdfWordBoxes,
@@ -391,27 +391,32 @@ export class BookReader {
           }
         }
         this.pdfDoc = await loadPdfDocument(newArrayBuffer);
-        // Re-extract clean visible page text (excluding white-out-covered old text) for accurate search & notes!
-        try {
-          const savedPdfPage = await this.pdfDoc.getPage(pageNum);
-          const vp1 = savedPdfPage.getViewport({ scale: 1 });
-          const rawTC = await savedPdfPage.getTextContent();
-          const cleanTC = filterOccludedTextContent(rawTC, vp1);
-          const cleanText = reconstructPageText(cleanTC);
-          if (cleanText) {
-            pageObj.text = cleanText;
-            await this.callbacks.onSaveModifiedPdf?.(this.book.id, newArrayBuffer, this.pagesText, pageNum);
-          }
-          savedPdfPage.cleanup();
-        } catch {
-          // keep patched text fallback
-        }
         this.thumbsBuiltForBookId = null;
         this.scrollBuiltForKey = null;
         await this.renderCurrentPage();
         if (this.el.stage) {
           this.el.stage.scrollTop = prevScrollTop;
           this.el.stage.scrollLeft = prevScrollLeft;
+        }
+        // Re-extract clean visible page text (excluding white-out-covered old text) for accurate search & notes!
+        try {
+          let cleanTC = null;
+          if (this.currentPage === pageNum && !this.spreadMode && this.lastTextContent) {
+            cleanTC = this.lastTextContent;
+          } else {
+            const savedPdfPage = await this.pdfDoc.getPage(pageNum);
+            const vp1 = savedPdfPage.getViewport({ scale: 1 });
+            const rawTC = await savedPdfPage.getTextContent();
+            cleanTC = filterOccludedTextContent(rawTC, vp1);
+            savedPdfPage.cleanup();
+          }
+          const cleanText = reconstructPageText(cleanTC);
+          if (cleanText) {
+            pageObj.text = cleanText;
+            await this.callbacks.onSaveModifiedPdf?.(this.book.id, newArrayBuffer, this.pagesText, pageNum);
+          }
+        } catch {
+          // keep patched text fallback
         }
       },
       onExit: () => {

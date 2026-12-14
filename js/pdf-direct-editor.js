@@ -398,6 +398,8 @@ const FONT_ALIAS_TO_FONTSOURCE = {
   opensans: 'open-sans',
   notoserif: 'noto-serif',
   notosans: 'noto-sans',
+  notonaskharabic: 'noto-naskh-arabic',
+  handyman: 'patrick-hand',
   sourceserif: 'source-serif-4',
   sourceserif4: 'source-serif-4',
   sourcesans: 'source-sans-3',
@@ -432,7 +434,9 @@ function parseFontNameToSourceSpec(cleanBase) {
   const raw = String(cleanBase || '').replace(/^[A-Z]{6}\+/, '').trim();
   if (!raw || /^g_d\d+_f\d+$/i.test(raw)) return null;
 
-  const lower = raw.toLowerCase();
+  // PDF subset ids like "NotoSerif-Regular-6703" are not part of the real family name or weight.
+  const rawNoId = raw.replace(/[-_]\d{3,}$/, '');
+  const lower = rawNoId.toLowerCase();
   const isItalic = /italic|ital\b|oblique|\bobl\b/i.test(lower);
   let weight = 400;
   if (/black|heavy|900/i.test(lower)) weight = 900;
@@ -444,7 +448,7 @@ function parseFontNameToSourceSpec(cleanBase) {
   else if (/thin|hairline|100/i.test(lower)) weight = 100;
 
   // Iteratively strip Canva / PostScript / encoding / truncated style & weight suffixes
-  let family = raw
+  let family = rawNoId
     .replace(/[_-]\d+pt/gi, '')
     .replace(/[-_](Identity-[HV]|WinAnsi|MacRoman|Uni[A-Z0-9-]+)$/i, '')
     .trim();
@@ -494,6 +498,36 @@ function parseFontNameToSourceSpec(cleanBase) {
  */
 async function fetchAutoMatchedFontBytes(spec, subset = 'latin') {
   if (!spec?.slug) return null;
+  // Built-in DejaVu fonts are already bundled in ./vendor/fonts/ — serve them directly with zero CDN calls!
+  const cleanSlug = String(spec.slug || '').toLowerCase();
+  if (cleanSlug === 'deja-vu-sans' || cleanSlug === 'dejavusans' || cleanSlug === 'deja-vu-serif' || cleanSlug === 'dejavuserif' || cleanSlug === 'deja-vu-sans-mono' || cleanSlug === 'dejavusansmono') {
+    const isBold = (spec.weight || 400) >= 600;
+    const builtinUrl = cleanSlug.includes('mono')
+      ? './vendor/fonts/DejaVuSansMono.ttf'
+      : cleanSlug.includes('serif')
+        ? './vendor/fonts/DejaVuSerif.ttf'
+        : isBold
+          ? './vendor/fonts/DejaVuSans-Bold.ttf'
+          : './vendor/fonts/DejaVuSans.ttf';
+    const cacheKey = `builtin-dejavu:${builtinUrl}`;
+    if (autoFontBytesCache.has(cacheKey)) return autoFontBytesCache.get(cacheKey);
+    try {
+      const r = await fetch(builtinUrl);
+      if (r.ok) {
+        const buf = await r.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const cssFaceName = `LibrotekaAuto_${cleanSlug.replace(/[^a-z0-9]/g, '')}_${isBold ? 700 : 400}`;
+        const record = { bytes, cssFaceName, slug: cleanSlug, weight: isBold ? 700 : 400, style: 'normal', subset: 'latin' };
+        autoFontBytesCache.set(cacheKey, record);
+        registerCssFontFace(cssFaceName, bytes, { weight: isBold ? '700' : '400', style: 'normal' });
+        return record;
+      }
+    } catch {
+      // fall through
+    }
+    return null;
+  }
+
   const weightCandidates = [spec.weight];
   if (spec.weight >= 600 && !weightCandidates.includes(700)) weightCandidates.push(700);
   if (spec.weight < 600 && !weightCandidates.includes(400)) weightCandidates.push(400);
@@ -512,8 +546,18 @@ async function fetchAutoMatchedFontBytes(spec, subset = 'latin') {
           cacheKey,
           (async () => {
             try {
-              const url = `https://cdn.jsdelivr.net/fontsource/fonts/${encodeURIComponent(spec.slug)}@latest/${subset}-${w}-${st}.ttf`;
-              const res = await fetch(url);
+              // Prefer fonts bundled inside the app (works offline), then fall back to the CDN.
+              const fileName = `${subset}-${w}-${st}.ttf`;
+              let res = null;
+              try {
+                const local = await fetch(`./vendor/fonts/fontsource/${encodeURIComponent(spec.slug)}/${fileName}`);
+                if (local.ok && /font|octet|ttf/i.test(local.headers.get('content-type') || 'font')) res = local;
+              } catch {
+                res = null;
+              }
+              if (!res) {
+                res = await fetch(`https://cdn.jsdelivr.net/fontsource/fonts/${encodeURIComponent(spec.slug)}@latest/${fileName}`);
+              }
               if (!res.ok) {
                 failedAutoFonts.add(cacheKey);
                 return null;
@@ -1228,12 +1272,15 @@ function buildEditableLines(textContent, viewport, cropTransform, pdfPageObj = n
     if (left + width < 0 || left > maxW || top + height < 0 || top > maxH) continue;
 
     const prev = lines[lines.length - 1];
+    const prevRight = prev ? prev.left + prev.width : 0;
+    const maxFH = prev ? Math.max(prev.fontH, fontH) : fontH;
     const sameBaseline =
       prev && Math.abs(prev.baselineY - baselineY) <= Math.min(prev.fontH, fontH) * 0.25;
     const reasonableGap =
       prev &&
-      left - (prev.left + prev.width) < Math.max(prev.fontH, fontH) * 2.0 &&
-      left >= prev.left - 3;
+      left - prevRight < maxFH * 2.0 &&
+      left > prev.left + Math.min(2, prev.width * 0.45) &&
+      left >= prevRight - Math.min(maxFH * 0.28, prev.width * 0.35);
 
     if (sameBaseline && reasonableGap) {
       const gap = left - (prev.left + prev.width);
@@ -2616,11 +2663,11 @@ export class PdfDirectEditor {
       }
     })();
 
-    // Layer B: Pre-fetch & permanently cache exact matching Fontsource TTFs for full-alphabet coverage
+    // Layer B: Pre-fetch & permanently cache matching bundled/Fontsource TTFs for full-alphabet coverage
     const seen = new Map();
     for (const blk of blocksSnapshot) {
       const spec = blk.fontProfile?.sourceSpec;
-      if (!spec?.slug || spec.isSubstitute) continue;
+      if (!spec?.slug) continue;
       const key = `${spec.slug}:${spec.weight}:${spec.style}`;
       if (!seen.has(key)) seen.set(key, { spec, blocks: [] });
       seen.get(key).blocks.push(blk);
@@ -3158,10 +3205,10 @@ export class PdfDirectEditor {
       }
     }
 
-    // Only a matching family can be used automatically; lookalike fonts are user choices.
+    // Use exact bundled or Fontsource family (including verified metric-compatible aliases like Times->Tinos, 29LTRiwaya->Crimson Pro).
     const sourceSpec = enrichedProfile.sourceSpec || parseFontNameToSourceSpec(enrichedProfile.cleanName);
-    if (sourceSpec?.slug && !sourceSpec.isSubstitute) {
-      for (const subset of ['latin', 'latin-ext']) {
+    if (sourceSpec?.slug) {
+      for (const subset of ['latin', 'latin-ext', 'arabic']) {
         const rec = await fetchAutoMatchedFontBytes(sourceSpec, subset);
         if (!rec?.bytes) continue;
         const autoKey = `auto-ttf-${rec.cssFaceName}`;

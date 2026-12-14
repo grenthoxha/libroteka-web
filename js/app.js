@@ -11,9 +11,9 @@
  */
 
 import { storage } from './storage.js?v=52';
-import { APP_VERSION } from './app-version.js?v=54';
-import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=54';
-import { GitHubDatabase } from './github-db.js?v=51';
+import { APP_VERSION } from './app-version.js?v=59';
+import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=59';
+import { GitHubDatabase } from './github-db.js?v=59';
 import {
   searchAllBooks,
   escapeHtml,
@@ -21,7 +21,7 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=54';
+import { BookReader } from './reader.js?v=59';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,
