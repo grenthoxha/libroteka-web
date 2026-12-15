@@ -3813,6 +3813,7 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
 .pdf-fullpage-line:not(.is-line-modified):not(.is-reflowed-below) span {
   color: transparent !important;
   background: transparent !important;
+  white-space: nowrap !important;
 }
 
 .pdf-fullpage-line:not(.is-line-modified):not(.is-reflowed-below) ::selection,

@@ -1166,17 +1166,19 @@ function inspectPageFonts(pdfPage, PDFLib, fontkit = null) {
   return results;
 }
 
-function fontSupportsAllGlyphs(font, text) {
+function fontSupportsAllGlyphs(font, text, { allowMissingWhitespace = false } = {}) {
   if (!text) return true;
+  const sample = allowMissingWhitespace ? String(text).replace(/\s+/g, '') : String(text);
+  if (!sample) return true;
 
   try {
-    if (/\p{Extended_Pictographic}/u.test(text)) return false;
+    if (/\p{Extended_Pictographic}/u.test(sample)) return false;
   } catch {
     // ignore
   }
 
   try {
-    font.encodeText(text);
+    font.encodeText(sample);
   } catch {
     return false;
   }
@@ -1184,8 +1186,8 @@ function fontSupportsAllGlyphs(font, text) {
   const fkFont = font?.embedder?.font;
   if (fkFont) {
     if (typeof fkFont.hasGlyphForCodePoint === 'function') {
-      for (const ch of text) {
-        if (/\s/.test(ch)) continue;
+      for (const ch of sample) {
+        if (allowMissingWhitespace && /\s/.test(ch)) continue;
         const cp = ch.codePointAt(0);
         if (cp != null && !fkFont.hasGlyphForCodePoint(cp)) {
           return false;
@@ -1194,7 +1196,7 @@ function fontSupportsAllGlyphs(font, text) {
     }
     if (typeof fkFont.layout === 'function') {
       try {
-        const run = fkFont.layout(text);
+        const run = fkFont.layout(sample);
         if (run?.glyphs?.some((g) => g && g.id === 0)) {
           return false;
         }
@@ -1205,6 +1207,74 @@ function fontSupportsAllGlyphs(font, text) {
   }
 
   return true;
+}
+
+function fontHasSpaceGlyph(font) {
+  if (!font) return false;
+  return fontSupportsAllGlyphs(font, ' ', { allowMissingWhitespace: false });
+}
+
+function safeSpaceWidthPdf(font, size) {
+  const fallback = (Number(size) || 12) * 0.25;
+  if (!font) return fallback;
+  if (fontHasSpaceGlyph(font)) {
+    try {
+      const w = font.widthOfTextAtSize(' ', size);
+      if (Number.isFinite(w) && w > size * 0.08 && w < size * 0.52) return w;
+    } catch {
+      // fallback below
+    }
+  }
+  return fallback;
+}
+
+function measurePdfTextSafe(font, text, size) {
+  if (!text || !font) return 0;
+  const norm = String(text).replace(/[\u00a0\u202f\u2007]/g, ' ');
+  if (fontHasSpaceGlyph(font)) {
+    try {
+      return font.widthOfTextAtSize(norm, size);
+    } catch {
+      // split measurement fallback below
+    }
+  }
+  const spW = safeSpaceWidthPdf(font, size);
+  let total = 0;
+  const parts = norm.match(/\s+|\S+/g) || [];
+  for (const part of parts) {
+    if (/^\s+$/.test(part)) {
+      total += part.length * spW;
+    } else {
+      try {
+        total += font.widthOfTextAtSize(part, size);
+      } catch {
+        total += part.length * size * 0.52;
+      }
+    }
+  }
+  return total;
+}
+
+function drawPdfTextSafe(pdfPage, text, opts) {
+  if (!text) return opts.x;
+  const norm = String(text).replace(/[\u00a0\u202f\u2007]/g, ' ');
+  const { font, size } = opts;
+  if (fontHasSpaceGlyph(font) && fontSupportsAllGlyphs(font, norm, { allowMissingWhitespace: false })) {
+    pdfPage.drawText(norm, opts);
+    return opts.x + font.widthOfTextAtSize(norm, size);
+  }
+  const spW = safeSpaceWidthPdf(font, size);
+  let curX = opts.x;
+  const parts = norm.match(/\s+|\S+/g) || [];
+  for (const part of parts) {
+    if (/^\s+$/.test(part)) {
+      curX += part.length * spW;
+    } else {
+      pdfPage.drawText(part, { ...opts, x: curX });
+      curX += font.widthOfTextAtSize(part, size);
+    }
+  }
+  return curX;
 }
 
 async function renderTextFallbackPng(text, pdfFontSize, cssFamily, cssWeight, cssStyle, colorHex) {
@@ -1506,8 +1576,11 @@ function mergeAdjacentRuns(runs) {
       prev &&
       Math.abs((prev.fontSize || 14) - (r.fontSize || 14)) < 0.05 &&
       (prev.colorHex || '#141414').toLowerCase() === (r.colorHex || '#141414').toLowerCase() &&
-      (prev.fontKey || 'auto') === (r.fontKey || 'auto')
-      && (prev.originalFontName || '') === (r.originalFontName || '')
+      (prev.fontKey || 'auto') === (r.fontKey || 'auto') &&
+      (prev.originalFontName || '') === (r.originalFontName || '') &&
+      Boolean(prev._customColor) === Boolean(r._customColor) &&
+      Boolean(prev._customSize) === Boolean(r._customSize) &&
+      Boolean(prev._customFont) === Boolean(r._customFont)
     ) {
       prev.text += r.text;
     } else {
@@ -1653,7 +1726,10 @@ function extractRunsFromContainer(containerEl, stopEl, baseRun) {
   const walker = document.createTreeWalker(containerEl, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
-    const cleanText = (node.nodeValue || '').replace(/[\r\n]+/g, '');
+    // Normalize contentEditable NBSP (\u00A0) to standard ASCII space (' ') so fonts & diffs never fail!
+    const cleanText = (node.nodeValue || '')
+      .replace(/[\r\n]+/g, '')
+      .replace(/[\u00a0\u202f\u2007]/g, ' ');
     if (!cleanText.length) continue;
 
     let el = node.parentElement;
@@ -1661,6 +1737,9 @@ function extractRunsFromContainer(containerEl, stopEl, baseRun) {
     let colorHex = baseRun.colorHex;
     let fontKey = baseRun.fontKey;
     let originalFontName = baseRun.originalFontName || '';
+    let customColor = false;
+    let customSize = false;
+    let customFont = false;
     const found = new Set();
 
     while (el && el !== stopEl) {
@@ -1673,10 +1752,17 @@ function extractRunsFromContainer(containerEl, stopEl, baseRun) {
       if (el.dataset?.pdfOriginalFont && !found.has('original')) {
         originalFontName = el.dataset.pdfOriginalFont; found.add('original');
       }
+      if (el.dataset?.pdfCustomColor === '1') customColor = true;
+      if (el.dataset?.pdfCustomSize === '1') customSize = true;
+      if (el.dataset?.pdfCustomFont === '1') customFont = true;
       el = el.parentElement;
     }
 
-    rawRuns.push({ text: cleanText, fontSize, colorHex, fontKey, originalFontName });
+    const runObj = { text: cleanText, fontSize, colorHex, fontKey, originalFontName };
+    if (customColor) runObj._customColor = true;
+    if (customSize) runObj._customSize = true;
+    if (customFont) runObj._customFont = true;
+    rawRuns.push(runObj);
   }
   return mergeAdjacentRuns(rawRuns);
 }
@@ -1703,7 +1789,7 @@ function extractLinesRunsFromBlockEditor(editorEl, baseRun) {
       flushLoose();
       linesOut.push([]);
     } else if (child.nodeType === Node.TEXT_NODE) {
-      const txt = (child.nodeValue || '').replace(/[\r\n]+/g, '');
+      const txt = (child.nodeValue || '').replace(/[\r\n]+/g, '').replace(/[\u00a0\u202f\u2007]/g, ' ');
       if (txt.length) looseRuns.push({ text: txt, ...baseRun });
     } else if (child.nodeType === Node.ELEMENT_NODE) {
       looseRuns.push(...extractRunsFromContainer(child, editorEl, baseRun));
@@ -2058,6 +2144,9 @@ export class PdfDirectEditor {
           span.dataset.pdfColor = run.colorHex;
           span.dataset.pdfFont = run.fontKey || 'auto';
           span.dataset.pdfOriginalFont = run.originalFontName || '';
+          if (run._customColor) span.dataset.pdfCustomColor = '1';
+          if (run._customSize) span.dataset.pdfCustomSize = '1';
+          if (run._customFont) span.dataset.pdfCustomFont = '1';
           span.style.fontFamily = st.cssFamily;
           span.style.fontWeight = st.cssWeight;
           span.style.fontStyle = st.cssStyle;
@@ -2196,6 +2285,8 @@ export class PdfDirectEditor {
 
     const deltaMarked = { ...styleDelta };
     if (styleDelta.colorHex) deltaMarked._customColor = true;
+    if (styleDelta.fontSize != null) deltaMarked._customSize = true;
+    if (styleDelta.fontKey != null) deltaMarked._customFont = styleDelta.fontKey !== 'auto';
 
     let updatedLinesRuns;
     if (sel && sel.end > sel.start && sel.end <= totalLen && totalLen > 0) {
@@ -2991,6 +3082,9 @@ export class PdfDirectEditor {
           span.dataset.pdfColor = run.colorHex || refFontState.inkHex || '#141414';
           span.dataset.pdfFont = run.fontKey || 'auto';
           span.dataset.pdfOriginalFont = run.originalFontName || '';
+          if (run._customColor) span.dataset.pdfCustomColor = '1';
+          if (run._customSize) span.dataset.pdfCustomSize = '1';
+          if (run._customFont) span.dataset.pdfCustomFont = '1';
           span.style.fontFamily = st.cssFamily;
           span.style.fontWeight = st.cssWeight;
           span.style.fontStyle = st.cssStyle;
@@ -3029,61 +3123,38 @@ export class PdfDirectEditor {
       (c) => c.tagName === 'DIV' || c.tagName === 'P'
     );
 
-    // Detect earliest line where line count changed (Enter / line merge) or a line wrapped onto 2+ rows
+    const isOrigLineUnchanged = (curRuns, ls) => {
+      const origPlain = (ls.origLines?.[0]?.text || '').replace(/[\u00a0\u202f\u2007]/g, ' ');
+      const curPlain = (curRuns || []).map((r) => r.text).join('').replace(/[\u00a0\u202f\u2007]/g, ' ');
+      if (curPlain !== origPlain) return false;
+      return !(curRuns || []).some(
+        (r) =>
+          Boolean(r._customColor) ||
+          Boolean(r._customSize) ||
+          Boolean(r._customFont) ||
+          (r.fontKey && r.fontKey !== 'auto')
+      );
+    };
+
+    // Structural reflow ONLY happens when user explicitly inserted or merged lines (M !== N)!
+    // NEVER trigger structural full-page redraw when M === N (e.g. CSS line height / font differences on untouched lines)!
     let firstReflowIdx = Infinity;
     if (M !== N) {
       let topSame = 0;
-      while (
-        topSame < N &&
-        topSame < M &&
-        linesRunsEqual([extracted[topSame]], [this.pageBlocks[topSame].originalLinesRuns[0]])
-      ) {
-        const dEl = domDivs[topSame];
-        const expH = parseFloat(dEl?.dataset?.expectedH) || this.pageBlocks[topSame].origHeight || 16;
-        if (dEl && dEl.offsetHeight > expH * 1.55) break;
+      while (topSame < N && topSame < M && isOrigLineUnchanged(extracted[topSame], this.pageBlocks[topSame])) {
         topSame++;
       }
       firstReflowIdx = topSame;
-    } else {
-      for (let i = 0; i < N; i++) {
-        const dEl = domDivs[i];
-        const expH = parseFloat(dEl?.dataset?.expectedH) || this.pageBlocks[i].origHeight || 16;
-        if (dEl && dEl.offsetHeight > expH * 1.55) {
-          firstReflowIdx = i;
-          break;
-        }
-      }
     }
 
-    fp.hasStructuralReflow = firstReflowIdx < Infinity;
+    fp.hasStructuralReflow = M !== N;
     let modifiedCount = 0;
 
-    if (!fp.hasStructuralReflow && M === N) {
+    if (M === N) {
       for (let i = 0; i < N; i++) {
         const ls = this.pageBlocks[i];
         ls.currentLinesRuns = [extracted[i]];
-        // Compare text & intentional style changes (ignoring unsampled default #141414 vs sampled inkHex)
-        const origRuns = ls.originalLinesRuns[0] || [];
-        const curRuns = extracted[i] || [];
-        let lineDiff = origRuns.length !== curRuns.length;
-        if (!lineDiff) {
-          for (let j = 0; j < origRuns.length; j++) {
-            const a = curRuns[j];
-            const b = origRuns[j];
-            const colorDiff =
-              Boolean(a._customColor) ||
-              (ls.metricsSampled && (a.colorHex || '').toLowerCase() !== (b.colorHex || '').toLowerCase());
-            if (
-              a.text !== b.text ||
-              Math.abs((a.fontSize || 12) - (b.fontSize || 12)) >= 0.05 ||
-              (a.fontKey || 'auto') !== (b.fontKey || 'auto') ||
-              colorDiff
-            ) {
-              lineDiff = true;
-              break;
-            }
-          }
-        }
+        const lineDiff = !isOrigLineUnchanged(extracted[i], ls);
         ls.modified = lineDiff;
         const dEl = domDivs[i];
         if (lineDiff) {
@@ -3092,7 +3163,7 @@ export class PdfDirectEditor {
           this.ensureBlockMetricsSampled(ls);
           if (!wasSampled && dEl) {
             for (const sp of dEl.querySelectorAll('span[data-pdf-size]')) {
-              if (!sp.dataset.customColor) {
+              if (!sp.dataset.pdfCustomColor) {
                 sp.dataset.pdfColor = ls.inkHex;
                 sp.style.color = ls.inkHex;
               }
@@ -3102,7 +3173,7 @@ export class PdfDirectEditor {
             dEl.classList.add('is-line-modified');
             dEl.classList.remove('is-reflowed-below');
             dEl.style.backgroundColor = ls.bgHex || '#ffffff';
-            const plain = curRuns.map((r) => r.text).join('');
+            const plain = (extracted[i] || []).map((r) => r.text).join('');
             dEl.style.wordSpacing = this.computeWordSpacingForLineText(ls, plain, scale);
           }
           if (ls.ghostEl) {
@@ -3149,12 +3220,25 @@ export class PdfDirectEditor {
         }
       }
 
+      let liveBotSame = 0;
+      while (
+        liveBotSame < N - safeTop &&
+        liveBotSame < M - safeTop &&
+        isOrigLineUnchanged(extracted[M - 1 - liveBotSame], this.pageBlocks[N - 1 - liveBotSame])
+      ) {
+        liveBotSame++;
+      }
+
       for (let d = safeTop; d < domDivs.length; d++) {
         const dEl = domDivs[d];
         dEl.classList.remove('is-line-modified');
         dEl.classList.add('is-reflowed-below');
         dEl.style.backgroundColor = fallbackBg;
-        dEl.style.wordSpacing = '0px';
+        const botOffset = M - d;
+        const matchedBotLs = botOffset <= liveBotSame ? this.pageBlocks[N - botOffset] : null;
+        dEl.style.wordSpacing = matchedBotLs
+          ? this.computeWordSpacingForLineText(matchedBotLs, matchedBotLs.origLines[0]?.text || '', scale)
+          : '0px';
         if (!dEl.style.marginLeft && refLs) {
           dEl.style.marginLeft = `${(refLs.origLeft || 40).toFixed(2)}px`;
           dEl.style.width = `${Math.max(60, refLs.colWidthCss || fp.pageWidthCss - 80).toFixed(1)}px`;
@@ -3850,7 +3934,7 @@ export class PdfDirectEditor {
             subset: true,
           });
         }
-        if (fontSupportsAllGlyphs(fontCache[cacheKey], textToDraw)) {
+        if (fontSupportsAllGlyphs(fontCache[cacheKey], textToDraw, { allowMissingWhitespace: true })) {
           return {
             font: fontCache[cacheKey],
             calibratedSize: patch.pdfFontSize,
@@ -3868,7 +3952,7 @@ export class PdfDirectEditor {
     if (originalStandard) {
       const key = `original-standard-${originalStandard}`;
       if (!fontCache[key]) fontCache[key] = await pdfLibDoc.embedFont(originalStandard);
-      if (fontSupportsAllGlyphs(fontCache[key], textToDraw)) {
+      if (fontSupportsAllGlyphs(fontCache[key], textToDraw, { allowMissingWhitespace: true })) {
         return { font: fontCache[key], calibratedSize: patch.pdfFontSize };
       }
     }
@@ -3884,7 +3968,7 @@ export class PdfDirectEditor {
           if (!fontCache[autoKey]) {
             fontCache[autoKey] = await pdfLibDoc.embedFont(rec.bytes, { subset: true });
           }
-          if (fontSupportsAllGlyphs(fontCache[autoKey], textToDraw)) {
+          if (fontSupportsAllGlyphs(fontCache[autoKey], textToDraw, { allowMissingWhitespace: true })) {
             const hz = patch.horizScale && patch.horizScale > 0.5 && patch.horizScale < 0.96 ? patch.horizScale : 1;
             return {
               font: fontCache[autoKey],
@@ -3912,7 +3996,7 @@ export class PdfDirectEditor {
         const enumVal = PDFLib.StandardFonts[stdName] || PDFLib.StandardFonts.Helvetica;
         fontCache[stdCacheKey] = await pdfLibDoc.embedFont(enumVal);
       }
-      if (fontSupportsAllGlyphs(fontCache[stdCacheKey], textToDraw)) {
+      if (fontSupportsAllGlyphs(fontCache[stdCacheKey], textToDraw, { allowMissingWhitespace: true })) {
         return {
           font: fontCache[stdCacheKey],
           calibratedSize: calibrateFontSizeToOriginal(fontCache[stdCacheKey], patch, patch.pdfFontSize),
@@ -4204,7 +4288,7 @@ export class PdfDirectEditor {
               fontCache,
               pageFontsCache
             );
-            const canDrawDirect = fontSupportsAllGlyphs(font, runText);
+            const canDrawDirect = fontSupportsAllGlyphs(font, runText, { allowMissingWhitespace: true });
             resolvedRuns.push({
               text: runText,
               runSize,
@@ -4222,7 +4306,7 @@ export class PdfDirectEditor {
             if (!tok) return 0;
             if (rr.canDrawDirect) {
               try {
-                return rr.font.widthOfTextAtSize(tok, rr.calibratedSize);
+                return measurePdfTextSafe(rr.font, tok, rr.calibratedSize);
               } catch {
                 // fallback estimate
               }
@@ -4314,32 +4398,31 @@ export class PdfDirectEditor {
             vIdx === 0 &&
             blk.isJustifiedFullLine &&
             matchedOrig?.originalWidthPdf > 40 &&
-            lineSegs.every((s) => s.canDrawDirect && fontSupportsAllGlyphs(s.font, s.text));
+            lineSegs.every((s) => s.canDrawDirect && fontSupportsAllGlyphs(s.font, s.text, { allowMissingWhitespace: true }));
 
           if (canJustifySingleFallback) {
             const totalSpaces = lineSegs.reduce((cnt, s) => cnt + ((s.text.match(/ /g) || []).length), 0);
             const refSeg = lineSegs[0];
-            const normalSpW = refSeg.font.widthOfTextAtSize(' ', refSeg.calibratedSize) || refSeg.calibratedSize * 0.25;
+            const normalSpW = safeSpaceWidthPdf(refSeg.font, refSeg.calibratedSize);
             const extraPerSp = totalSpaces >= 2 ? (matchedOrig.originalWidthPdf - lineTotalW) / totalSpaces : 0;
             if (totalSpaces >= 2 && extraPerSp >= -normalSpW * 0.28 && extraPerSp <= normalSpW * 2.0) {
               let jCursorX = tx;
               for (const seg of lineSegs) {
                 const c = hexToRgb01(seg.runInkHex);
                 const colorObj = PDFLib.rgb(c.r, c.g, c.b);
-                const spW = seg.font.widthOfTextAtSize(' ', seg.calibratedSize) || normalSpW;
-                const parts = seg.text.match(/ +|\S+/g) || [];
+                const spW = safeSpaceWidthPdf(seg.font, seg.calibratedSize);
+                const parts = seg.text.replace(/[\u00a0\u202f\u2007]/g, ' ').match(/ +|\S+/g) || [];
                 for (const part of parts) {
                   if (/^ +$/.test(part)) {
                     jCursorX += part.length * (spW + extraPerSp);
                   } else {
-                    pdfPage.drawText(part, {
+                    jCursorX = drawPdfTextSafe(pdfPage, part, {
                       x: jCursorX,
                       y: ty,
                       size: seg.calibratedSize,
                       font: seg.font,
                       color: colorObj,
                     });
-                    jCursorX += seg.font.widthOfTextAtSize(part, seg.calibratedSize);
                   }
                 }
               }
@@ -4351,16 +4434,15 @@ export class PdfDirectEditor {
 
           for (const seg of lineSegs) {
             if (!seg.text) continue;
-            if (seg.canDrawDirect && fontSupportsAllGlyphs(seg.font, seg.text)) {
+            if (seg.canDrawDirect && fontSupportsAllGlyphs(seg.font, seg.text, { allowMissingWhitespace: true })) {
               const c = hexToRgb01(seg.runInkHex);
-              pdfPage.drawText(seg.text, {
+              cursorX = drawPdfTextSafe(pdfPage, seg.text, {
                 x: cursorX,
                 y: ty,
                 size: seg.calibratedSize,
                 font: seg.font,
                 color: PDFLib.rgb(c.r, c.g, c.b),
               });
-              cursorX += seg.font.widthOfTextAtSize(seg.text, seg.calibratedSize);
             } else {
               const st = this.getFontVisualStyle(seg.runFontKey, seg.runPatchCtx);
               const fallback = await renderTextFallbackPng(
@@ -4433,33 +4515,57 @@ export class PdfDirectEditor {
     pageFontsCache,
   }) {
     try {
-      if (blk.isAdded || blk.moved || blk.isCentered || blk.origLines?.length !== 1) return false;
+      if (blk.isAdded || blk.moved || blk.origLines?.length !== 1) return false;
       if (Math.abs(vp.rotation || 0) % 360 !== 0) return false;
       if (blk.currentLinesRuns?.length !== 1) return false;
 
       const origLine = blk.origLines[0];
       if (!origLine?.rawItems?.length) return false;
 
+      const origTextNorm = String(origLine.text || '').replace(/[\u00a0\u202f\u2007]/g, ' ');
       const paraRuns = blk.currentLinesRuns[0] || [];
-      const newPlain = paraRuns.map((r) => String(r.text || '')).join('');
+      const newPlain = paraRuns
+        .map((r) => String(r.text || ''))
+        .join('')
+        .replace(/[\u00a0\u202f\u2007]/g, ' ');
       if (!newPlain.trim().length) return false;
-      if (newPlain === origLine.text) return false;
+      if (newPlain === origTextNorm) return false;
 
-      // If user explicitly changed font family, custom color, or size on the line, use full-line renderer
+      // Only fall back to full-line renderer if user explicitly overrode font family, color, or font size!
       const origInkLower = (blk.originalInkHex || '#141414').toLowerCase();
       for (const r of paraRuns) {
-        if (r.fontKey && r.fontKey !== 'auto') return false;
-        if (r._customColor && (r.colorHex || '').toLowerCase() !== origInkLower) return false;
-        const expectedOrigSize =
-          blk.fontContexts?.[r.originalFontName]?.pdfFontSize || origLine.pdfFontSize || blk.pdfFontSize;
-        if (Math.abs((Number(r.fontSize) || expectedOrigSize) - expectedOrigSize) > 0.25) return false;
+        if (Boolean(r._customFont) || (r.fontKey && r.fontKey !== 'auto')) return false;
+        if (Boolean(r._customColor) && (r.colorHex || '').toLowerCase() !== origInkLower) return false;
+        if (Boolean(r._customSize)) return false;
       }
+
+      // Identify the actually changed words so untouched rare glyphs elsewhere on the line never block surgical save
+      const origProbeWords = origTextNorm.match(/\S+/g) || [];
+      const newProbeWords = newPlain.match(/\S+/g) || [];
+      let probeP = 0;
+      while (
+        probeP < origProbeWords.length &&
+        probeP < newProbeWords.length &&
+        origProbeWords[probeP] === newProbeWords[probeP]
+      ) {
+        probeP++;
+      }
+      let probeS = 0;
+      while (
+        probeS < origProbeWords.length - probeP &&
+        probeS < newProbeWords.length - probeP &&
+        origProbeWords[origProbeWords.length - 1 - probeS] ===
+          newProbeWords[newProbeWords.length - 1 - probeS]
+      ) {
+        probeS++;
+      }
+      const changedWordsSample = newProbeWords.slice(probeP, newProbeWords.length - probeS).join('') || 'a';
 
       // Resolve fonts for new runs
       const resolvedRuns = [];
       let charCursor = 0;
       for (const run of paraRuns) {
-        const runText = String(run.text || '');
+        const runText = String(run.text || '').replace(/[\u00a0\u202f\u2007]/g, ' ');
         if (!runText.length) continue;
         const runSize = Math.max(5, Math.min(72, Number(run.fontSize) || blk.pdfFontSize || 12));
         const runInkHex = run.colorHex || blk.originalInkHex || '#141414';
@@ -4468,7 +4574,7 @@ export class PdfDirectEditor {
           fontKey: 'auto',
           pdfFontSize: runSize,
           originalFontSize: originalRun?.pdfFontSize || origLine.pdfFontSize,
-          originalText: originalRun?.originalText || origLine.text,
+          originalText: originalRun?.originalText || origTextNorm,
           originalWidthPdf: originalRun?.originalWidthPdf || origLine.originalWidthPdf,
           visualAscentPdf: blk.visualAscentPdf,
           horizScale: origLine.horizScale,
@@ -4477,16 +4583,32 @@ export class PdfDirectEditor {
           fontProfile: originalRun?.fontProfile || origLine.fontProfile,
           detectedFontKey: origLine.fontKey,
         };
-        const { font, calibratedSize } = await this.resolveBestPdfFontForPatch(
-          pdfLibDoc,
-          pdfPage,
-          PDFLib,
-          runPatchCtx,
-          runText,
-          fontCache,
-          pageFontsCache
-        );
-        if (!font || !fontSupportsAllGlyphs(font, runText)) return false;
+        let resolved = null;
+        try {
+          resolved = await this.resolveBestPdfFontForPatch(
+            pdfLibDoc,
+            pdfPage,
+            PDFLib,
+            runPatchCtx,
+            runText,
+            fontCache,
+            pageFontsCache
+          );
+        } catch {
+          resolved = await this.resolveBestPdfFontForPatch(
+            pdfLibDoc,
+            pdfPage,
+            PDFLib,
+            runPatchCtx,
+            changedWordsSample,
+            fontCache,
+            pageFontsCache
+          );
+        }
+        const { font, calibratedSize } = resolved || {};
+        if (!font || !fontSupportsAllGlyphs(font, changedWordsSample, { allowMissingWhitespace: true })) {
+          return false;
+        }
         resolvedRuns.push({
           start: charCursor,
           end: charCursor + runText.length,
@@ -4565,9 +4687,9 @@ export class PdfDirectEditor {
 
         for (let c = 0; c < str.length; c++) {
           const ch = str[c];
-          let wCss = (ri.fontH || origLine.fontH) * 0.5;
+          let wCss = (ri.fontH || origLine.fontH) * (/\s/.test(ch) ? 0.25 : 0.5);
           try {
-            wCss = fRec.font.widthOfTextAtSize(ch, fRec.calibratedSize) * vp.scale;
+            wCss = measurePdfTextSafe(fRec.font, ch, fRec.calibratedSize) * vp.scale;
           } catch {
             // fallback char estimate
           }
@@ -4605,7 +4727,8 @@ export class PdfDirectEditor {
         prevItemRightCss = Math.max(prevItemRightCss, ri.left + ri.width);
       }
 
-      if (builtOrig !== origLine.text || charBoxesCss.length !== builtOrig.length) return false;
+      builtOrig = builtOrig.replace(/[\u00a0\u202f\u2007]/g, ' ');
+      if (builtOrig !== origTextNorm || charBoxesCss.length !== builtOrig.length) return false;
 
       const toPdfX = (cssX) => vp.convertToPdfPoint(cssX + offX, origLine.baselineY + offY)[0];
       const [lineLeftPdf, tyBaseline] = vp.convertToPdfPoint(origLine.left + offX, origLine.baselineY + offY);
@@ -4733,13 +4856,16 @@ export class PdfDirectEditor {
           const e = Math.min(cEnd, rr.end);
           if (e > s) {
             const sub = rr.text.slice(s - rr.start, e - rr.start);
-            total += rr.font.widthOfTextAtSize(sub, rr.calibratedSize);
+            total += measurePdfTextSafe(rr.font, sub, rr.calibratedSize);
           }
         }
         return total;
       };
 
-      const drawNewSlicePdf = (cStart, cEnd, xPdf, yPdf, opacityVal = 1, appendTrailingSpace = false) => {
+      let carrierFallbackFont = null;
+      let visibleFallbackFont = null;
+
+      const drawNewSlicePdf = async (cStart, cEnd, xPdf, yPdf, opacityVal = 1, appendTrailingSpace = false) => {
         let curX = xPdf;
         const matching = [];
         for (const rr of resolvedRuns) {
@@ -4751,16 +4877,57 @@ export class PdfDirectEditor {
           const { rr, sub } = matching[i];
           const textOut = appendTrailingSpace && i === matching.length - 1 ? `${sub} ` : sub;
           const c = hexToRgb01(rr.runInkHex);
-          const opts = {
-            x: curX,
-            y: yPdf,
-            size: rr.calibratedSize,
-            font: rr.font,
-            color: PDFLib.rgb(c.r, c.g, c.b),
-          };
-          if (opacityVal < 1) opts.opacity = opacityVal;
-          pdfPage.drawText(textOut, opts);
-          curX += rr.font.widthOfTextAtSize(sub, rr.calibratedSize);
+          const colorObj = PDFLib.rgb(c.r, c.g, c.b);
+
+          if (opacityVal === 0) {
+            // Invisible PDF.js text-layer carrier: must include real ' ' space & full Unicode without ever drawing .notdef
+            if (fontSupportsAllGlyphs(rr.font, textOut, { allowMissingWhitespace: false })) {
+              pdfPage.drawText(textOut, {
+                x: curX,
+                y: yPdf,
+                size: rr.calibratedSize,
+                font: rr.font,
+                color: colorObj,
+                opacity: 0,
+              });
+            } else {
+              if (!carrierFallbackFont) {
+                carrierFallbackFont = await this.embedCachedBuiltinFont(pdfLibDoc, PDFLib, 'sans', fontCache);
+              }
+              pdfPage.drawText(textOut, {
+                x: curX,
+                y: yPdf,
+                size: rr.calibratedSize,
+                font: carrierFallbackFont,
+                color: colorObj,
+                opacity: 0,
+              });
+            }
+            curX += measurePdfTextSafe(rr.font, sub, rr.calibratedSize);
+          } else {
+            let drawFont = rr.font;
+            if (!fontSupportsAllGlyphs(drawFont, sub, { allowMissingWhitespace: true })) {
+              if (!visibleFallbackFont) {
+                visibleFallbackFont = await this.embedCachedBuiltinFont(
+                  pdfLibDoc,
+                  PDFLib,
+                  blk.detectedFontKey || 'serif',
+                  fontCache
+                );
+              }
+              drawFont = visibleFallbackFont;
+            }
+            const opts = {
+              x: curX,
+              y: yPdf,
+              size: rr.calibratedSize,
+              font: drawFont,
+              color: colorObj,
+            };
+            if (opacityVal < 1) opts.opacity = opacityVal;
+            drawPdfTextSafe(pdfPage, textOut, opts);
+            curX += measurePdfTextSafe(drawFont, sub, rr.calibratedSize);
+          }
         }
         return curX;
       };
@@ -4782,8 +4949,7 @@ export class PdfDirectEditor {
       const k = newWords.length;
 
       const baseRR = resolvedRuns[0];
-      const normalSpacePdf =
-        baseRR.font.widthOfTextAtSize(' ', baseRR.calibratedSize) || baseRR.calibratedSize * 0.25;
+      const normalSpacePdf = safeSpaceWidthPdf(baseRR.font, baseRR.calibratedSize);
       let origAvgSpacePdf = normalSpacePdf;
       if (m >= 2) {
         let gapSum = 0;
@@ -4820,10 +4986,10 @@ export class PdfDirectEditor {
         });
       };
 
-      const emitInvisibleLineCarrier = (placements) => {
+      const emitInvisibleLineCarrier = async (placements) => {
         for (let i = 0; i < placements.length; i++) {
           const wp = placements[i];
-          drawNewSlicePdf(wp.nw.start, wp.nw.end, wp.xPdf, tyBaseline, 0, i < placements.length - 1);
+          await drawNewSlicePdf(wp.nw.start, wp.nw.end, wp.xPdf, tyBaseline, 0, i < placements.length - 1);
         }
       };
 
@@ -4839,11 +5005,11 @@ export class PdfDirectEditor {
             const avail = origWords[i + 1].drawLeftPdf - origWords[i].drawLeftPdf;
             const remGap = avail - newWords[i].widthPdf;
             const origGap = origWords[i + 1].drawLeftPdf - origWords[i].advanceRightPdf;
-            if (remGap < normalSpacePdf * 0.56 || remGap > Math.max(origGap * 2.2, normalSpacePdf * 2.85)) {
+            if (remGap < normalSpacePdf * 0.42 || remGap > Math.max(origGap * 2.5, normalSpacePdf * 3.4)) {
               allSlotsFit = false;
               break;
             }
-          } else if (origWords[i].drawLeftPdf + newWords[i].widthPdf > maxColRightPdf + 1.5) {
+          } else if (origWords[i].drawLeftPdf + newWords[i].widthPdf > maxColRightPdf + 2.5) {
             allSlotsFit = false;
             break;
           }
@@ -4866,15 +5032,15 @@ export class PdfDirectEditor {
             if (isPureAppend && advanceMatchesInk) {
               // TIER 1: ZERO white-out! Draw ONLY the added letter(s) right at the end of the untouched word!
               const appendX = Math.max(ow.advanceRightPdf, ow.inkRightPdf + 0.18);
-              drawNewSlicePdf(nw.start + ow.word.length, nw.end, appendX, tyBaseline, 1, false);
+              await drawNewSlicePdf(nw.start + ow.word.length, nw.end, appendX, tyBaseline, 1, false);
             } else {
               // TIER 2: Surgical single-word white-out at canvas-verified 0-ink paper midpoints!
               drawWhiteOutPdf(cutPdf[i], cutPdf[i + 1]);
-              drawNewSlicePdf(nw.start, nw.end, ow.drawLeftPdf, tyBaseline, 1, false);
+              await drawNewSlicePdf(nw.start, nw.end, ow.drawLeftPdf, tyBaseline, 1, false);
             }
           }
 
-          emitInvisibleLineCarrier(
+          await emitInvisibleLineCarrier(
             origWords.map((ow, idx) => ({ nw: newWords[idx], xPdf: ow.drawLeftPdf }))
           );
           return true;
@@ -4914,14 +5080,14 @@ export class PdfDirectEditor {
               ? nextSuffixLeftPdf - origWords[m - s - 1].advanceRightPdf
               : origAvgSpacePdf;
 
-          if (remGap >= normalSpacePdf * 0.56 && remGap <= Math.max(origLastGap * 2.2, normalSpacePdf * 2.85)) {
+          if (remGap >= normalSpacePdf * 0.42 && remGap <= Math.max(origLastGap * 2.5, normalSpacePdf * 3.4)) {
             if (p < m - s) {
               drawWhiteOutPdf(cutPdf[p], cutPdf[m - s]);
             }
             const midPlacements = [];
             let curX = slotStartPdf;
             for (const nw of midNew) {
-              drawNewSlicePdf(nw.start, nw.end, curX, tyBaseline, 1, false);
+              await drawNewSlicePdf(nw.start, nw.end, curX, tyBaseline, 1, false);
               midPlacements.push({ nw, xPdf: curX });
               curX += nw.widthPdf + origAvgSpacePdf;
             }
@@ -4933,7 +5099,7 @@ export class PdfDirectEditor {
                 xPdf: ow.drawLeftPdf,
               })),
             ];
-            emitInvisibleLineCarrier(placements);
+            await emitInvisibleLineCarrier(placements);
             return true;
           }
         }
@@ -4941,12 +5107,12 @@ export class PdfDirectEditor {
 
       // PATH 3: Unchanged prefix words (p > 0) stay 100% untouched original PDF; reflow only the tail [p .. k-1]
       // on this single line while preserving the book's justified right margin!
-      if (p > 0) {
+      if (p > 0 && !blk.isCentered) {
         const tailNew = newWords.slice(p);
         if (tailNew.length === 0) {
           // Trailing words deleted -> white-out ONLY the deleted trailing words!
           if (p < m) drawWhiteOutPdf(cutPdf[p], cutPdf[m]);
-          emitInvisibleLineCarrier(
+          await emitInvisibleLineCarrier(
             origWords.slice(0, p).map((ow, idx) => ({ nw: newWords[idx], xPdf: ow.drawLeftPdf }))
           );
           return true;
@@ -4956,19 +5122,19 @@ export class PdfDirectEditor {
           p < m ? origWords[p].drawLeftPdf : origWords[p - 1].advanceRightPdf + origAvgSpacePdf;
         const tailWordsW = tailNew.reduce((acc, w) => acc + w.widthPdf, 0);
         const tailSpaces = Math.max(0, tailNew.length - 1);
-        const minTailTotal = tailWordsW + tailSpaces * (normalSpacePdf * 0.65);
+        const minTailTotal = tailWordsW + tailSpaces * (normalSpacePdf * 0.58);
 
-        if (tailStartPdf + minTailTotal <= maxColRightPdf + 1.5) {
+        if (tailStartPdf + minTailTotal <= maxColRightPdf + 2.5) {
           let tailSpacePdf = origAvgSpacePdf;
           if (blk.isJustifiedFullLine && tailSpaces >= 1) {
             const justSp = (lineRightPdf - tailStartPdf - tailWordsW) / tailSpaces;
-            if (justSp >= normalSpacePdf * 0.65 && justSp <= normalSpacePdf * 2.8) {
+            if (justSp >= normalSpacePdf * 0.58 && justSp <= normalSpacePdf * 2.95) {
               tailSpacePdf = justSp;
             }
           }
-          if (tailStartPdf + tailWordsW + tailSpaces * tailSpacePdf > maxColRightPdf + 1.5 && tailSpaces >= 1) {
+          if (tailStartPdf + tailWordsW + tailSpaces * tailSpacePdf > maxColRightPdf + 2.5 && tailSpaces >= 1) {
             tailSpacePdf = Math.max(
-              normalSpacePdf * 0.65,
+              normalSpacePdf * 0.58,
               (maxColRightPdf - tailStartPdf - tailWordsW) / tailSpaces
             );
           }
@@ -4979,7 +5145,7 @@ export class PdfDirectEditor {
           const tailPlacements = [];
           let curX = tailStartPdf;
           for (const nw of tailNew) {
-            drawNewSlicePdf(nw.start, nw.end, curX, tyBaseline, 1, false);
+            await drawNewSlicePdf(nw.start, nw.end, curX, tyBaseline, 1, false);
             tailPlacements.push({ nw, xPdf: curX });
             curX += nw.widthPdf + tailSpacePdf;
           }
@@ -4987,7 +5153,7 @@ export class PdfDirectEditor {
             ...origWords.slice(0, p).map((ow, idx) => ({ nw: newWords[idx], xPdf: ow.drawLeftPdf })),
             ...tailPlacements,
           ];
-          emitInvisibleLineCarrier(placements);
+          await emitInvisibleLineCarrier(placements);
           return true;
         }
       }
@@ -5005,6 +5171,7 @@ export class PdfDirectEditor {
    * Preserves untouched lines above (and below, when slot fits!) as 100% original PDF vector glyphs!
    */
   async saveFullPageStructuralReflow({
+    ctx,
     pdfLibDoc,
     pdfPage,
     PDFLib,
@@ -5030,39 +5197,27 @@ export class PdfDirectEditor {
       text: newFull,
     });
 
-    const domDivs = fp.editorEl
-      ? Array.from(fp.editorEl.children).filter((c) => c.tagName === 'DIV' || c.tagName === 'P')
-      : [];
-    const isDomWrapped = (idx) => {
-      const dEl = domDivs[idx];
-      if (!dEl) return false;
-      const expH = parseFloat(dEl.dataset?.expectedH) || this.pageBlocks[idx]?.origHeight || 16;
-      return dEl.offsetHeight > expH * 1.55;
-    };
-
     const lineMatchesOrig = (domIdx, origIdx) => {
       const ls = this.pageBlocks[origIdx];
       if (!ls) return false;
-      const origRuns = ls.originalLinesRuns[0] || [];
+      const origPlain = (ls.origLines?.[0]?.text || '').replace(/[\u00a0\u202f\u2007]/g, ' ');
       const curRuns = D[domIdx] || [];
-      if (origRuns.length !== curRuns.length) return false;
-      for (let j = 0; j < origRuns.length; j++) {
-        const a = curRuns[j];
-        const b = origRuns[j];
-        if (
-          a.text !== b.text ||
-          Math.abs((a.fontSize || 12) - (b.fontSize || 12)) >= 0.05 ||
-          (a.fontKey || 'auto') !== (b.fontKey || 'auto') ||
-          Boolean(a._customColor)
-        ) {
-          return false;
-        }
-      }
-      return true;
+      const curPlain = curRuns
+        .map((r) => String(r.text || ''))
+        .join('')
+        .replace(/[\u00a0\u202f\u2007]/g, ' ');
+      if (curPlain !== origPlain) return false;
+      return !curRuns.some(
+        (r) =>
+          Boolean(r._customColor) ||
+          Boolean(r._customSize) ||
+          Boolean(r._customFont) ||
+          (r.fontKey && r.fontKey !== 'auto')
+      );
     };
 
     let topSame = 0;
-    while (topSame < N && topSame < M && lineMatchesOrig(topSame, topSame) && !isDomWrapped(topSame)) {
+    while (topSame < N && topSame < M && lineMatchesOrig(topSame, topSame)) {
       topSame++;
     }
 
@@ -5070,15 +5225,14 @@ export class PdfDirectEditor {
     while (
       botSame < N - topSame &&
       botSame < M - topSame &&
-      lineMatchesOrig(M - 1 - botSame, N - 1 - botSame) &&
-      !isDomWrapped(M - 1 - botSame)
+      lineMatchesOrig(M - 1 - botSame, N - 1 - botSame)
     ) {
       botSame++;
     }
 
     const wrapDomLine = async (domIdx) => {
       const paraRuns = D[domIdx] || [];
-      const paraPlain = paraRuns.map((r) => r.text).join('');
+      const paraPlain = paraRuns.map((r) => String(r.text || '')).join('').replace(/[\u00a0\u202f\u2007]/g, ' ');
       const refBlock =
         (N > 0 ? this.pageBlocks[Math.min(domIdx, N - 1)] : null) || {
           origLeft: 42,
@@ -5111,7 +5265,7 @@ export class PdfDirectEditor {
       const matchedOrig = refBlock.origLines?.[0];
       const resolvedRuns = [];
       for (const run of paraRuns) {
-        const runText = String(run.text || '');
+        const runText = String(run.text || '').replace(/[\u00a0\u202f\u2007]/g, ' ');
         if (!runText.length) continue;
         const runSize = Math.max(5, Math.min(72, Number(run.fontSize) || refBlock.pdfFontSize || 12));
         const runFontKey = run.fontKey || 'auto';
@@ -5143,7 +5297,7 @@ export class PdfDirectEditor {
           fontCache,
           pageFontsCache
         );
-        const canDrawDirect = fontSupportsAllGlyphs(font, runText);
+        const canDrawDirect = fontSupportsAllGlyphs(font, runText, { allowMissingWhitespace: true });
         resolvedRuns.push({
           text: runText,
           runSize,
@@ -5160,7 +5314,7 @@ export class PdfDirectEditor {
         if (!tok) return 0;
         if (rr.canDrawDirect) {
           try {
-            return rr.font.widthOfTextAtSize(tok, rr.calibratedSize);
+            return measurePdfTextSafe(rr.font, tok, rr.calibratedSize);
           } catch {
             // fallback
           }
@@ -5241,17 +5395,17 @@ export class PdfDirectEditor {
       }
     };
 
-    const drawVisualLinesAt = async (vLines, startOrigIdx) => {
+    const computeVisualBaselinesCss = (count, startOrigIdx, slotLimitExclusive = N) => {
       const refStepCss =
         this.pageBlocks[Math.min(startOrigIdx, Math.max(0, N - 1))]?.lineStepCss || 18;
       let prevBaseCss =
         startOrigIdx > 0 && this.pageBlocks[startOrigIdx - 1]?.origLines?.[0]
           ? this.pageBlocks[startOrigIdx - 1].origLines[0].baselineY
           : 44;
-
-      for (let v = 0; v < vLines.length; v++) {
-        const vl = vLines[v];
-        const slotBlock = startOrigIdx + v < N ? this.pageBlocks[startOrigIdx + v] : null;
+      const out = [];
+      for (let v = 0; v < count; v++) {
+        const slotBlock =
+          startOrigIdx + v < slotLimitExclusive ? this.pageBlocks[startOrigIdx + v] : null;
         const slotBase = slotBlock?.origLines?.[0]?.baselineY;
         const cssBaselineY =
           slotBase && slotBase > prevBaseCss + 4
@@ -5260,7 +5414,15 @@ export class PdfDirectEditor {
               ? slotBase
               : prevBaseCss + refStepCss;
         prevBaseCss = cssBaselineY;
+        out.push(cssBaselineY);
+      }
+      return out;
+    };
 
+    const drawVisualLinesWithBaselines = async (vLines, baselinesCss) => {
+      for (let v = 0; v < vLines.length; v++) {
+        const vl = vLines[v];
+        const cssBaselineY = baselinesCss[v];
         if (!vl.segs || !vl.segs.length) continue;
         const [tx, ty] = vp.convertToPdfPoint(vl.leftCss + offX, cssBaselineY + offY);
         const [centerPdfX] = vp.convertToPdfPoint(
@@ -5272,16 +5434,15 @@ export class PdfDirectEditor {
 
         for (const seg of vl.segs) {
           if (!seg.text) continue;
-          if (seg.canDrawDirect && fontSupportsAllGlyphs(seg.font, seg.text)) {
+          if (seg.canDrawDirect && fontSupportsAllGlyphs(seg.font, seg.text, { allowMissingWhitespace: true })) {
             const c = hexToRgb01(seg.runInkHex);
-            pdfPage.drawText(seg.text, {
+            cursorX = drawPdfTextSafe(pdfPage, seg.text, {
               x: cursorX,
               y: ty,
               size: seg.calibratedSize,
               font: seg.font,
               color: PDFLib.rgb(c.r, c.g, c.b),
             });
-            cursorX += seg.font.widthOfTextAtSize(seg.text, seg.calibratedSize);
           } else {
             const st = this.getFontVisualStyle(seg.runFontKey, seg.runPatchCtx);
             const fallback = await renderTextFallbackPng(
@@ -5306,26 +5467,150 @@ export class PdfDirectEditor {
       }
     };
 
-    // Check if changed middle fits inside [topSame .. N - botSame) without pushing bottom lines!
+    // Preserve untouched bottom lines [N - botSame .. N - 1] whenever possible!
     if (N > 0 && botSame > 0) {
+      const firstBotOrig = N - botSame;
       const midVisual = [];
       for (let d = topSame; d < M - botSame; d++) {
         midVisual.push(...(await wrapDomLine(d)));
       }
-      if (midVisual.length <= N - botSame - topSame) {
-        whiteOutOrigRange(topSame, N - botSame);
-        await drawVisualLinesAt(midVisual, topSame);
+
+      const midBaselines = computeVisualBaselinesCss(midVisual.length, topSame, firstBotOrig);
+      const refStepCss =
+        this.pageBlocks[Math.min(topSame, Math.max(0, N - 1))]?.lineStepCss || 18;
+      const refFontH =
+        this.pageBlocks[Math.min(topSame, Math.max(0, N - 1))]?.origLines?.[0]?.fontH ||
+        refStepCss * 0.75;
+      const lastMidBaseCss = midBaselines.length
+        ? midBaselines[midBaselines.length - 1]
+        : topSame > 0
+          ? this.pageBlocks[topSame - 1].origLines[0].baselineY
+          : 44;
+      const firstBotBlock = this.pageBlocks[firstBotOrig];
+
+      // Case A: Edited middle fits inside existing slots OR above first untouched bottom line without moving it!
+      if (
+        midVisual.length <= firstBotOrig - topSame ||
+        lastMidBaseCss + refFontH * 0.3 <= firstBotBlock.origTop + 1.5
+      ) {
+        whiteOutOrigRange(topSame, firstBotOrig);
+        await drawVisualLinesWithBaselines(midVisual, midBaselines);
         return;
       }
+
+      // Case B: Edited middle pushes into firstBotBlock -> shift ONLY lines up to the first absorbing paragraph gap,
+      // and preserve 100% of shifted untouched lines' original book pixels + invisible text-layer carrier!
+      const requiredFirstBotBaseCss = lastMidBaseCss + refStepCss;
+      const shiftDeltaCss = Math.max(
+        0,
+        requiredFirstBotBaseCss - (firstBotBlock.origLines?.[0]?.baselineY || firstBotBlock.origTop)
+      );
+
+      let stopOrig = firstBotOrig + 1;
+      while (stopOrig < N) {
+        const prevLn = this.pageBlocks[stopOrig - 1]?.origLines?.[0];
+        const nextBlk = this.pageBlocks[stopOrig];
+        if (prevLn && nextBlk && prevLn.top + prevLn.height + shiftDeltaCss <= nextBlk.origTop + 1.0) {
+          break;
+        }
+        stopOrig++;
+      }
+
+      const dispW = ctx?.cropTransform?.displayWidth || vp.width;
+      const dispH = ctx?.cropTransform?.displayHeight || vp.height;
+      const shiftedCutouts = new Map();
+
+      if (ctx?.canvas && ctx.canvas.width > 4 && ctx.canvas.height > 4) {
+        for (let origIdx = firstBotOrig; origIdx < stopOrig; origIdx++) {
+          const ln = this.pageBlocks[origIdx]?.origLines?.[0];
+          if (!ln) continue;
+          const prevLn = origIdx > 0 ? this.pageBlocks[origIdx - 1]?.origLines?.[0] : null;
+          const nextLn = origIdx + 1 < N ? this.pageBlocks[origIdx + 1]?.origLines?.[0] : null;
+          let cTop = Math.max(0, ln.top - 0.5);
+          if (prevLn) cTop = Math.max(cTop, (prevLn.top + prevLn.height + ln.top) * 0.5);
+          let cBot = Math.min(dispH, ln.top + ln.height + 0.5);
+          if (nextLn) cBot = Math.min(cBot, (ln.top + ln.height + nextLn.top) * 0.5);
+          const cLeft = Math.max(0, ln.left - 1.5);
+          const cRight = Math.min(dispW, ln.left + ln.width + 1.5);
+          if (cRight - cLeft > 6 && cBot - cTop > 4 && cBot + shiftDeltaCss <= dispH - 1) {
+            const cut = await captureCanvasRegionCutout(
+              ctx.canvas,
+              cLeft,
+              cTop,
+              cRight - cLeft,
+              cBot - cTop,
+              dispW,
+              dispH
+            );
+            if (cut?.pngBytes) {
+              shiftedCutouts.set(origIdx, {
+                pngBytes: cut.pngBytes,
+                left: cLeft,
+                top: cTop,
+                width: cRight - cLeft,
+                height: cBot - cTop,
+              });
+            }
+          }
+        }
+      }
+
+      whiteOutOrigRange(topSame, stopOrig);
+      await drawVisualLinesWithBaselines(midVisual, midBaselines);
+
+      let carrierFont = null;
+      for (let origIdx = firstBotOrig; origIdx < stopOrig; origIdx++) {
+        const ls = this.pageBlocks[origIdx];
+        const ln = ls?.origLines?.[0];
+        if (!ln) continue;
+        const cut = shiftedCutouts.get(origIdx);
+        if (cut) {
+          const [nx1, nyTop] = vp.convertToPdfPoint(cut.left + offX, cut.top + shiftDeltaCss + offY);
+          const [nx2, nyBot] = vp.convertToPdfPoint(
+            cut.left + cut.width + offX,
+            cut.top + cut.height + shiftDeltaCss + offY
+          );
+          const pngImg = await pdfLibDoc.embedPng(cut.pngBytes);
+          pdfPage.drawImage(pngImg, {
+            x: Math.min(nx1, nx2),
+            y: Math.min(nyTop, nyBot),
+            width: Math.abs(nx2 - nx1),
+            height: Math.abs(nyTop - nyBot),
+          });
+          if (!carrierFont) {
+            carrierFont = await this.embedCachedBuiltinFont(pdfLibDoc, PDFLib, 'sans', fontCache);
+          }
+          const [cxPdf, cyPdf] = vp.convertToPdfPoint(ln.left + offX, ln.baselineY + shiftDeltaCss + offY);
+          const carrierText = String(ln.text || '').replace(/[\u00a0\u202f\u2007]/g, ' ');
+          if (carrierText.trim()) {
+            drawPdfTextSafe(pdfPage, carrierText, {
+              x: cxPdf,
+              y: cyPdf,
+              size: ln.pdfFontSize || ls.pdfFontSize || 11,
+              font: carrierFont,
+              color: PDFLib.rgb(0, 0, 0),
+              opacity: 0,
+            });
+          }
+        } else {
+          const domIdx = M - (N - origIdx);
+          const vLines = await wrapDomLine(domIdx);
+          const baseY = ln.baselineY + shiftDeltaCss;
+          const vBaselines = vLines.map((_, idx) => baseY + idx * refStepCss);
+          await drawVisualLinesWithBaselines(vLines, vBaselines);
+        }
+      }
+      return;
     }
 
-    // Otherwise flow cleanly from topSame downward while keeping lines 0 .. topSame - 1 100% original PDF!
+    // Fallback when all lines from topSame..M were modified down to the bottom of the page
     const tailVisual = [];
     for (let d = topSame; d < M; d++) {
       tailVisual.push(...(await wrapDomLine(d)));
     }
     if (N > 0) whiteOutOrigRange(topSame, N);
-    await drawVisualLinesAt(tailVisual, topSame);
+    const tailBaselines = computeVisualBaselinesCss(tailVisual.length, topSame, N);
+    await drawVisualLinesWithBaselines(tailVisual, tailBaselines);
   }
 
   async downloadCurrentPdf() {

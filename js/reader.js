@@ -19,7 +19,7 @@ import {
   renderPdfTextLayer,
   filterOccludedTextContent,
   reconstructPageText,
-} from './pdf-engine.js?v=62';
+} from './pdf-engine.js?v=63';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -40,7 +40,7 @@ import {
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
 } from './reader-extras.js?v=61';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=62';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=63';
 import {
   mergeMarkerFragments,
   orderPdfWordBoxes,
