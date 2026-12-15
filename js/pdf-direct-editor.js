@@ -1741,9 +1741,10 @@ export class PdfDirectEditor {
     this.callbacks = callbacks;
 
     this.active = false;
-    this.tool = 'edit-text'; // 'edit-text' | 'move' | 'add-text'
+    this.tool = 'edit-text'; // 'edit-text' | 'edit-page' | 'move' | 'add-text'
 
-    this.pageBlocks = []; // Whole-page editable blocks on the current page
+    this.pageBlocks = []; // Per-line states on the current page
+    this.fullPageState = null; // Unified whole-page editor state when tool === 'edit-page'
     this.addedBlocks = []; // User-added "+ Shto tekst" blocks
     this.movedRegions = []; // User-moved image/graphic cutouts
     this.undoStack = []; // { type, id, snapshot }
@@ -1763,9 +1764,12 @@ export class PdfDirectEditor {
 
   cacheDom() {
     this.el = {
+      startChooser: document.getElementById('pdfEditStartChooser'),
+      chooserCloseBtn: document.getElementById('pdfEditChooserCloseBtn'),
       toolbar: document.getElementById('pdfEditToolbar'),
       layer: document.getElementById('pdfDirectEditLayer'),
       modeEditBtn: document.getElementById('pdfEditModeReplaceBtn'),
+      modeFullPageBtn: document.getElementById('pdfEditModeFullPageBtn'),
       modeMoveBtn: document.getElementById('pdfEditModeMoveBtn'),
       modeAddBtn: document.getElementById('pdfEditModeAddBtn'),
       fontSelect: document.getElementById('pdfEditFontSelect'),
@@ -2070,6 +2074,10 @@ export class PdfDirectEditor {
 
   syncBlockStateFromDom(state, pushUndoIfFirst = true) {
     if (!state?.editorEl) return;
+    if (state.isFullPage) {
+      this.syncFullPageStateFromDom(pushUndoIfFirst);
+      return;
+    }
     this.ensureBlockMetricsSampled(state);
 
     const baseRun = this.getActiveBaseRun(state);
@@ -2169,7 +2177,12 @@ export class PdfDirectEditor {
     const ctx = this.callbacks.getCurrentContext();
     if (!ctx?.viewport) return;
 
-    this.ensureBlockMetricsSampled(state);
+    if (state.isFullPage) {
+      const activeIdx = Math.max(0, Math.min(state.activeLineIdx || 0, this.pageBlocks.length - 1));
+      if (this.pageBlocks[activeIdx]) this.ensureBlockMetricsSampled(this.pageBlocks[activeIdx]);
+    } else {
+      this.ensureBlockMetricsSampled(state);
+    }
     const editorEl = state.editorEl;
     const baseRun = this.getActiveBaseRun(state);
     const prevSnapshot = state.currentLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
@@ -2186,7 +2199,7 @@ export class PdfDirectEditor {
 
     let updatedLinesRuns;
     if (sel && sel.end > sel.start && sel.end <= totalLen && totalLen > 0) {
-      // Partial selection (even 1 SINGLE letter!) -> style ONLY the selected characters across lines!
+      // Partial selection (1 letter, 1 word, multiple lines, or Ctrl+A whole page!) -> style ONLY selected characters!
       let pos = 0;
       updatedLinesRuns = linesRuns.map((lr) => {
         const lineLen = lr.reduce((s, r) => s + r.text.length, 0);
@@ -2202,12 +2215,29 @@ export class PdfDirectEditor {
         );
       });
 
-      this.renderBlockLinesIntoEditor(editorEl, updatedLinesRuns, state, ctx.viewport.scale);
+      if (state.isFullPage) {
+        state.currentLinesRuns = updatedLinesRuns;
+        this.renderFullPageLinesIntoDom(ctx.viewport.scale);
+      } else {
+        this.renderBlockLinesIntoEditor(editorEl, updatedLinesRuns, state, ctx.viewport.scale);
+      }
       editorEl.focus();
       restoreEditorSelectionOffsets(editorEl, sel.start, sel.end);
       this._savedSelection = { start: sel.start, end: sel.end };
+    } else if (state.isFullPage) {
+      // No selection inside whole-page editor -> style ONLY the single line under the caret (never alter the whole page on click!)
+      const targetLine = Math.max(0, Math.min(state.activeLineIdx || 0, linesRuns.length - 1));
+      updatedLinesRuns = linesRuns.map((lr, idx) =>
+        idx === targetLine ? lr.map((r) => ({ ...r, ...deltaMarked })) : lr
+      );
+      state.currentLinesRuns = updatedLinesRuns;
+      this.renderFullPageLinesIntoDom(ctx.viewport.scale);
+      if (sel) {
+        editorEl.focus();
+        restoreEditorSelectionOffsets(editorEl, sel.start, sel.end);
+      }
     } else {
-      // Whole block style update
+      // Whole 1-line block style update
       if (styleDelta.fontSize != null) state.pdfFontSize = styleDelta.fontSize;
       if (styleDelta.colorHex != null) state.inkHex = styleDelta.colorHex;
       if (styleDelta.fontKey != null) state.fontKey = styleDelta.fontKey;
@@ -2222,7 +2252,7 @@ export class PdfDirectEditor {
 
     if (!state.isAdded) {
       this.undoStack.push({
-        type: 'block-edit',
+        type: state.isFullPage ? 'fullpage-edit' : 'block-edit',
         blockId: state.id,
         prevLinesRuns: prevSnapshot,
       });
@@ -2243,8 +2273,12 @@ export class PdfDirectEditor {
 
   getChangedCount() {
     let cnt = 0;
-    for (const b of this.pageBlocks) {
-      if (b.modified || b.moved) cnt++;
+    if (this.tool === 'edit-page' && this.fullPageState) {
+      cnt += this.fullPageState.modifiedLineCount || 0;
+    } else {
+      for (const b of this.pageBlocks) {
+        if (b.modified || b.moved) cnt++;
+      }
     }
     for (const a of this.addedBlocks) {
       if (a.modified) cnt++;
@@ -2259,16 +2293,36 @@ export class PdfDirectEditor {
     if (this.el.patchCount) {
       if (cnt > 0) {
         this.el.patchCount.textContent = `${cnt} ndryshim${cnt === 1 ? '' : 'e'}`;
+      } else if (this.tool === 'edit-page') {
+        this.el.patchCount.textContent = 'Krejt faqja gati';
       } else if (this.tool === 'move') {
         this.el.patchCount.textContent = 'Zvarrit tekst ose imazh';
       } else if (this.tool === 'add-text') {
         this.el.patchCount.textContent = 'Kliko për tekst të ri';
       } else {
-        this.el.patchCount.textContent = 'Kliko kudo për editim';
+        this.el.patchCount.textContent = 'Kliko fjalën/rreshtin';
       }
     }
     if (this.el.undoBtn) this.el.undoBtn.disabled = this.undoStack.length === 0;
     if (this.el.saveBtn) this.el.saveBtn.disabled = cnt === 0;
+  }
+
+  isChooserOpen() {
+    return Boolean(this.el.startChooser && !this.el.startChooser.hidden);
+  }
+
+  toggleStartChooser() {
+    if (!this.el.startChooser) {
+      this.open('edit-text');
+      return true;
+    }
+    const willOpen = this.el.startChooser.hidden;
+    this.el.startChooser.hidden = !willOpen;
+    return willOpen;
+  }
+
+  hideStartChooser() {
+    if (this.el.startChooser) this.el.startChooser.hidden = true;
   }
 
   bindEvents() {
@@ -2277,11 +2331,26 @@ export class PdfDirectEditor {
         event.preventDefault(); event.returnValue = '';
       }
     });
-    this.el.toolbar.querySelector('.pdf-edit-mode-options').addEventListener('click', (event) => {
-      if (event.target.closest('button')) this.el.toolbar.querySelector('details').open = false;
+    this.el.chooserCloseBtn?.addEventListener('click', () => {
+      this.hideStartChooser();
+      this.callbacks.onExit?.();
+    });
+    this.el.startChooser?.querySelectorAll('[data-edit-choice]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.editChoice || 'edit-text';
+        this.hideStartChooser();
+        this.callbacks.onModeChosen?.(mode);
+      });
+    });
+    this.el.toolbar.querySelector('.pdf-edit-mode-options')?.addEventListener('click', (event) => {
+      if (event.target.closest('button')) {
+        const det = this.el.toolbar.querySelector('details');
+        if (det) det.open = false;
+      }
     });
     this.el.compareBtn.addEventListener('click', () => this.toggleOriginalPreview());
     this.el.modeEditBtn?.addEventListener('click', () => this.setTool('edit-text'));
+    this.el.modeFullPageBtn?.addEventListener('click', () => this.setTool('edit-page'));
     this.el.modeMoveBtn?.addEventListener('click', () => this.setTool('move'));
     this.el.modeAddBtn?.addEventListener('click', () => this.setTool('add-text'));
 
@@ -2380,7 +2449,13 @@ export class PdfDirectEditor {
     const ctx = this.callbacks.getCurrentContext();
     const scale = ctx?.viewport?.scale || 1;
 
-    if (action.type === 'block-edit') {
+    if (action.type === 'fullpage-edit') {
+      if (this.fullPageState && this.fullPageState.editorEl) {
+        this.fullPageState.currentLinesRuns = action.prevLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
+        this.renderFullPageLinesIntoDom(scale);
+        this.syncFullPageStateFromDom(false);
+      }
+    } else if (action.type === 'block-edit') {
       const state = this.pageBlocks.find((b) => b.id === action.blockId);
       if (state && state.editorEl) {
         state.currentLinesRuns = action.prevLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
@@ -2427,10 +2502,12 @@ export class PdfDirectEditor {
     this.updateBadge();
   }
 
-  open() {
+  open(initialTool = 'edit-text') {
+    this.hideStartChooser();
     this.active = true;
-    this.tool = 'edit-text';
+    this.tool = initialTool || 'edit-text';
     this.pageBlocks = [];
+    this.fullPageState = null;
     this.addedBlocks = [];
     this.movedRegions = [];
     this.undoStack = [];
@@ -2444,14 +2521,17 @@ export class PdfDirectEditor {
     this.el.compareBtn.setAttribute('aria-pressed', 'false');
     this.el.feedback.hidden = false;
     this.el.feedback.setAttribute('role', 'status');
-    this.el.feedback.textContent = 'Ndryshimet shfaqen këtu përpara ruajtjes. Përdor “Shiko origjinalin” për krahasim.';
+    this.el.feedback.textContent =
+      this.tool === 'edit-page'
+        ? 'Editim i krejt faqes aktiv: pamja origjinale ruhet dhe ndryshon vetëm teksti që shkruan.'
+        : 'Kliko vetëm fjalën ose rreshtin që dëshiron të ndryshosh — pjesa tjetër nuk preket.';
     this.el.layer.hidden = false;
     this.refreshFontSelectOptions();
     if (this.el.colorSelect) {
       this.el.colorSelect.value = 'auto';
       this.selectedColor = 'auto';
     }
-    this.setTool('edit-text', false);
+    this.setTool(this.tool, false);
     this.renderOverlay();
 
     fetchBuiltinFontBytes('sans')
@@ -2460,8 +2540,10 @@ export class PdfDirectEditor {
   }
 
   close() {
+    this.hideStartChooser();
     this.active = false;
     this.pageBlocks = [];
+    this.fullPageState = null;
     this.addedBlocks = [];
     this.movedRegions = [];
     this.undoStack = [];
@@ -2496,8 +2578,52 @@ export class PdfDirectEditor {
   }
 
   setTool(tool, keepBlocks = true) {
+    const prevTool = this.tool;
+    if (keepBlocks && this.active && prevTool !== tool) {
+      if (this.activeBlockState) {
+        this.syncBlockStateFromDom(this.activeBlockState, false);
+      }
+      const switchingFullPage = prevTool === 'edit-page' || tool === 'edit-page';
+      if (switchingFullPage) {
+        let carried = null;
+        if (prevTool === 'edit-page' && this.fullPageState) {
+          if (
+            this.fullPageState.currentLinesRuns.length === this.pageBlocks.length &&
+            !this.fullPageState.hasStructuralReflow
+          ) {
+            carried = this.fullPageState.currentLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
+          } else if (this.fullPageState.modified) {
+            const ok = window.confirm(
+              'Ke shtuar ose bashkuar rreshta në modalitetin "Krejt faqen". Ruaji me "Ruaj në PDF" ose konfirmo për të kaluar pa ato ndryshime?'
+            );
+            if (!ok) return;
+          }
+        } else if (tool === 'edit-page' && this.pageBlocks.length) {
+          carried = this.pageBlocks.map((b) => (b.currentLinesRuns?.[0] || []).map((r) => ({ ...r })));
+        }
+
+        this.tool = tool;
+        this.el.modeEditBtn?.classList.toggle('active', tool === 'edit-text');
+        this.el.modeFullPageBtn?.classList.toggle('active', tool === 'edit-page');
+        this.el.modeMoveBtn?.classList.toggle('active', tool === 'move');
+        this.el.modeAddBtn?.classList.toggle('active', tool === 'add-text');
+        this.el.layer.classList.toggle('move-mode', tool === 'move');
+        this.el.layer.classList.toggle('add-mode', tool === 'add-text');
+        if (this.el.feedback) {
+          this.el.feedback.hidden = false;
+          this.el.feedback.textContent =
+            tool === 'edit-page'
+              ? 'Editim i krejt faqes aktiv: kliko kudo në faqe — pamja origjinale nuk ndryshon derisa të shkruash.'
+              : 'Kliko vetëm fjalën ose rreshtin që dëshiron të ndryshosh — pjesa tjetër nuk preket.';
+        }
+        this.renderOverlay(carried);
+        return;
+      }
+    }
+
     this.tool = tool;
     this.el.modeEditBtn?.classList.toggle('active', tool === 'edit-text');
+    this.el.modeFullPageBtn?.classList.toggle('active', tool === 'edit-page');
     this.el.modeMoveBtn?.classList.toggle('active', tool === 'move');
     this.el.modeAddBtn?.classList.toggle('active', tool === 'add-text');
     this.el.layer.classList.toggle('move-mode', tool === 'move');
@@ -2516,14 +2642,15 @@ export class PdfDirectEditor {
   }
 
   /**
-   * Render ALL editable text blocks across the entire page simultaneously!
+   * Render editable overlay in either surgical 1-line mode ('edit-text') or unified whole-page mode ('edit-page')!
    */
-  renderOverlay() {
+  renderOverlay(carriedLineRuns = null) {
     if (!this.active) return;
     const ctx = this.callbacks.getCurrentContext();
     const layer = this.el.layer;
     layer.innerHTML = '';
     this.pageBlocks = [];
+    this.fullPageState = null;
     this.addedBlocks = [];
     this.movedRegions = [];
     this.undoStack = [];
@@ -2542,7 +2669,8 @@ export class PdfDirectEditor {
     const blocks = buildEditableBlocks(ctx.textContent, ctx.viewport, ctx.cropTransform, ctx.pdfPageObj);
     const frag = document.createDocumentFragment();
 
-    for (const blk of blocks) {
+    for (let idx = 0; idx < blocks.length; idx++) {
+      const blk = blocks[idx];
       const perLineRuns = blk.lines.map((ln) =>
         mergeAdjacentRuns(
           (ln.itemRuns && ln.itemRuns.length ? ln.itemRuns : [{ text: ln.text, pdfFontSize: ln.pdfFontSize }]).map(
@@ -2557,32 +2685,11 @@ export class PdfDirectEditor {
         )
       );
 
-      // For multi-line paragraphs, join soft-wrapped lines into ONE natural flowing paragraph so editing
-      // line 1 automatically reflows lines 2..N inside the exact book column width!
-      let initialLinesRuns = perLineRuns;
-      if (blk.isFlowParagraph && perLineRuns.length > 1) {
-        const flatRuns = [];
-        for (let i = 0; i < perLineRuns.length; i++) {
-          const runs = perLineRuns[i];
-          if (i > 0 && flatRuns.length && runs.length) {
-            const prevTxt = flatRuns[flatRuns.length - 1].text || '';
-            const nextTxt = runs[0].text || '';
-            if (prevTxt.endsWith('-') && !prevTxt.endsWith(' -')) {
-              flatRuns[flatRuns.length - 1] = {
-                ...flatRuns[flatRuns.length - 1],
-                text: prevTxt.slice(0, -1),
-              };
-            } else if (!/\s$/.test(prevTxt) && !/^\s/.test(nextTxt)) {
-              flatRuns[flatRuns.length - 1] = {
-                ...flatRuns[flatRuns.length - 1],
-                text: prevTxt + ' ',
-              };
-            }
-          }
-          flatRuns.push(...runs.map((r) => ({ ...r })));
-        }
-        initialLinesRuns = [mergeAdjacentRuns(flatRuns)];
-      }
+      const initialLinesRuns = perLineRuns;
+      const carriedForLine =
+        Array.isArray(carriedLineRuns) && carriedLineRuns.length === blocks.length && carriedLineRuns[idx]
+          ? [carriedLineRuns[idx].map((r) => ({ ...r }))]
+          : null;
 
       const wrapOrigLeft = blk.isCentered
         ? Math.max(8, blk.left + blk.width / 2 - blk.colWidthCss / 2)
@@ -2626,19 +2733,463 @@ export class PdfDirectEditor {
         modified: false,
         moved: false,
         originalLinesRuns: initialLinesRuns.map((lr) => lr.map((r) => ({ ...r }))),
-        currentLinesRuns: initialLinesRuns.map((lr) => lr.map((r) => ({ ...r }))),
+        currentLinesRuns: (carriedForLine || initialLinesRuns).map((lr) => lr.map((r) => ({ ...r }))),
         ghostEl: null,
         wrapEl: null,
         editorEl: null,
       };
+      state.modified = !linesRunsEqual(state.currentLinesRuns, state.originalLinesRuns);
 
-      this.mountBlockDom(state, frag, ctx.viewport.scale);
+      if (this.tool !== 'edit-page') {
+        this.mountBlockDom(state, frag, ctx.viewport.scale);
+        if (state.modified) {
+          this.ensureBlockMetricsSampled(state);
+          this.applyBlockVisualState(state);
+        }
+      }
       this.pageBlocks.push(state);
     }
 
+    if (this.tool === 'edit-page') {
+      this.mountFullPageDom(frag, ctx, maxW, maxH);
+    }
+
     layer.appendChild(frag);
+    if (this.tool === 'edit-page' && this.fullPageState) {
+      this.syncFullPageStateFromDom(false);
+    }
     this.updateBadge();
     this.warmUpAutoMatchedPageFonts();
+  }
+
+  /**
+   * Mount ONE unified whole-page contentEditable directly over #pdfCanvas.
+   * Untouched lines remain 100% transparent so clicking anywhere NEVER changes the page's appearance!
+   */
+  mountFullPageDom(parentContainer, ctx, maxW, maxH) {
+    for (const ls of this.pageBlocks) {
+      const ghost = document.createElement('div');
+      ghost.className = 'pdf-block-ghost';
+      ghost.hidden = true;
+      ghost.style.left = `${(ls.origLeft - 2.0).toFixed(1)}px`;
+      ghost.style.top = `${(ls.origTop - 1.0).toFixed(1)}px`;
+      ghost.style.width = `${(ls.origWidth + 4.0).toFixed(1)}px`;
+      ghost.style.height = `${(ls.origHeight + 2.0).toFixed(1)}px`;
+      ls.ghostEl = ghost;
+      parentContainer.appendChild(ghost);
+    }
+
+    const fullEditor = document.createElement('div');
+    fullEditor.className = 'pdf-fullpage-editor';
+    fullEditor.contentEditable = 'true';
+    fullEditor.spellcheck = false;
+    fullEditor.setAttribute('role', 'textbox');
+    fullEditor.setAttribute('aria-multiline', 'true');
+    fullEditor.setAttribute('aria-label', 'Edito krejt faqen PDF');
+    fullEditor.style.minHeight = `${Math.floor(maxH)}px`;
+
+    const refFirst = this.pageBlocks[0];
+    const origLinesRuns = this.pageBlocks.length
+      ? this.pageBlocks.map((b) => b.originalLinesRuns[0].map((r) => ({ ...r })))
+      : [[]];
+    const curLinesRuns = this.pageBlocks.length
+      ? this.pageBlocks.map((b) => b.currentLinesRuns[0].map((r) => ({ ...r })))
+      : [[]];
+
+    this.fullPageState = {
+      id: 'fullpage-editor',
+      isFullPage: true,
+      isAdded: false,
+      pageNum: ctx.pageNum,
+      pageWidthCss: maxW,
+      pageHeightCss: maxH,
+      activeLineIdx: 0,
+      hasStructuralReflow: false,
+      modified: false,
+      modifiedLineCount: 0,
+      pdfFontSize: refFirst?.pdfFontSize || 12,
+      originalFontSize: refFirst?.pdfFontSize || 12,
+      fontProfile: refFirst?.fontProfile || { fontKey: 'sans', isSerif: false, isBold: false, isItalic: false, isMono: false },
+      pdfJsFontName: refFirst?.pdfJsFontName || '',
+      detectedFontKey: refFirst?.detectedFontKey || 'sans',
+      fontKey: 'auto',
+      bgHex: '#ffffff',
+      inkHex: '#141414',
+      originalInkHex: '#141414',
+      originalLinesRuns: origLinesRuns,
+      currentLinesRuns: curLinesRuns,
+      fontContexts: Object.assign({}, ...this.pageBlocks.map((b) => b.fontContexts || {})),
+      editorEl: fullEditor,
+    };
+
+    this.renderFullPageLinesIntoDom(ctx.viewport.scale);
+    parentContainer.appendChild(fullEditor);
+
+    const syncActiveCaretLine = () => {
+      this.activeBlockState = this.fullPageState;
+      const sel = window.getSelection();
+      const anchor = sel?.anchorNode;
+      const lineDiv =
+        anchor?.nodeType === 1
+          ? anchor.closest?.('.pdf-fullpage-line')
+          : anchor?.parentElement?.closest?.('.pdf-fullpage-line');
+      if (lineDiv?.dataset?.origIdx != null) {
+        const idx = Number(lineDiv.dataset.origIdx);
+        const ls = this.pageBlocks[idx];
+        if (ls) {
+          this.fullPageState.activeLineIdx = idx;
+          const wasSampled = ls.metricsSampled;
+          this.ensureBlockMetricsSampled(ls);
+          if (!wasSampled && !ls.modified) {
+            for (const sp of lineDiv.querySelectorAll('span[data-pdf-size]')) {
+              sp.dataset.pdfColor = ls.inkHex;
+              sp.style.color = ls.inkHex;
+            }
+          }
+          this.fullPageState.pdfFontSize = ls.pdfFontSize;
+          this.fullPageState.originalInkHex = ls.originalInkHex;
+          this.fullPageState.inkHex = ls.inkHex;
+          this.fullPageState.bgHex = ls.bgHex;
+          if (!this.customFonts.has(this.selectedFontKey)) {
+            this.selectedFontKey = 'auto';
+            if (this.el.fontSelect) this.el.fontSelect.value = 'auto';
+          }
+          if (this.el.sizeInput && document.activeElement !== this.el.sizeInput) {
+            this.selectedFontSize = ls.pdfFontSize;
+            this.el.sizeInput.value = String(Math.round(ls.pdfFontSize * 10) / 10);
+          }
+        }
+      }
+    };
+
+    fullEditor.addEventListener('focus', syncActiveCaretLine);
+    fullEditor.addEventListener('mouseup', () => {
+      syncActiveCaretLine();
+      this.captureEditorSelection();
+    });
+    fullEditor.addEventListener('keyup', (e) => {
+      syncActiveCaretLine();
+      if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Shift', 'Control', 'Alt', 'Meta', 'Escape'].includes(e.key)) {
+        this.syncFullPageStateFromDom(true);
+      }
+      this.captureEditorSelection();
+    });
+    fullEditor.addEventListener('input', () => {
+      this.syncFullPageStateFromDom(true);
+    });
+    fullEditor.addEventListener('compositionend', () => {
+      this.syncFullPageStateFromDom(true);
+    });
+    fullEditor.addEventListener('paste', (e) => {
+      e.preventDefault();
+      const text = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+      document.execCommand('insertText', false, text);
+    });
+    fullEditor.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') fullEditor.blur();
+    });
+  }
+
+  computeWordSpacingForLineText(ls, textStr, viewportScale) {
+    if (!ls || ls.isCentered || ls.origWidth < 20) return '0px';
+    const origLine = ls.origLines?.[0];
+    if (!origLine) return '0px';
+    const spaceCount = (String(textStr || '').match(/ /g) || []).length;
+    if (spaceCount < 1) return '0px';
+    try {
+      if (!previewMeasureCtx) {
+        previewMeasureCtx = document.createElement('canvas').getContext('2d');
+      }
+      const st = this.getFontVisualStyle(ls.fontKey || 'auto', ls);
+      const fontPx = (ls.pdfFontSize || origLine.pdfFontSize || 12) * (viewportScale || 1);
+      const stylePrefix = st.cssStyle === 'italic' ? 'italic ' : '';
+      previewMeasureCtx.font = `${stylePrefix}${st.cssWeight || '400'} ${fontPx}px ${st.cssFamily}`;
+
+      const origSpaces = (origLine.text.match(/ /g) || []).length;
+      const origNatW = previewMeasureCtx.measureText(origLine.text).width;
+      const origPerSpace = origSpaces > 0 ? (ls.origWidth - origNatW) / origSpaces : 0;
+      let wsPx = 0;
+      if (ls.isJustifiedFullLine || Math.abs(origPerSpace) > 0.35) {
+        if (ls.isJustifiedFullLine && spaceCount >= 2) {
+          const curNatW = previewMeasureCtx.measureText(textStr).width;
+          const needed = (ls.origWidth - curNatW) / spaceCount;
+          wsPx =
+            needed >= -fontPx * 0.14 && needed <= fontPx * 1.45
+              ? needed
+              : Math.max(-fontPx * 0.14, Math.min(fontPx * 1.2, origPerSpace));
+        } else {
+          wsPx = Math.max(-fontPx * 0.14, Math.min(fontPx * 1.2, origPerSpace));
+        }
+      }
+      return Math.abs(wsPx) > 0.15 ? `${wsPx.toFixed(2)}px` : '0px';
+    } catch {
+      return '0px';
+    }
+  }
+
+  renderFullPageLinesIntoDom(viewportScale) {
+    const fp = this.fullPageState;
+    if (!fp?.editorEl) return;
+    const editorEl = fp.editorEl;
+    editorEl.innerHTML = '';
+
+    const N = this.pageBlocks.length;
+    const linesRuns = fp.currentLinesRuns?.length ? fp.currentLinesRuns : [[]];
+    const M = linesRuns.length;
+    let prevBottom = 0;
+
+    for (let d = 0; d < M; d++) {
+      const lr = linesRuns[d] || [];
+      const refLs = N > 0 ? this.pageBlocks[Math.min(d, N - 1)] : null;
+      const exactLs = d < N && M === N ? this.pageBlocks[d] : null;
+      const origLn = exactLs?.origLines?.[0] || (d < N ? this.pageBlocks[d].origLines?.[0] : null);
+
+      const lineBoxH = origLn
+        ? Math.max(10, Math.round(origLn.height * 100) / 100)
+        : Math.max(14, Math.round((refLs?.lineStepCss || 18) * 100) / 100);
+      const topCss = origLn
+        ? origLn.top
+        : prevBottom + Math.max(2, (refLs?.lineStepCss || lineBoxH) - lineBoxH);
+      const marginTop = d === 0 && !origLn ? 36 : topCss - prevBottom;
+      prevBottom = (d === 0 && !origLn ? 36 : topCss) + lineBoxH;
+
+      const leftCss = origLn ? origLn.left : refLs?.origLeft || 40;
+      const colW = Math.max(
+        60,
+        (exactLs ? exactLs.colWidthCss : refLs?.colWidthCss) || fp.pageWidthCss - leftCss - 24
+      );
+
+      const div = document.createElement('div');
+      div.className = `pdf-block-line pdf-fullpage-line${exactLs?.isCentered ? ' is-centered' : ''}`;
+      if (exactLs) div.dataset.origIdx = String(d);
+      div.dataset.expectedH = String(lineBoxH);
+      div.style.marginTop = `${marginTop.toFixed(2)}px`;
+      div.style.marginLeft = `${leftCss.toFixed(2)}px`;
+      div.style.width = `${colW.toFixed(1)}px`;
+      div.style.lineHeight = `${lineBoxH.toFixed(2)}px`;
+      div.style.minHeight = `${lineBoxH.toFixed(2)}px`;
+
+      const refFontState = exactLs || refLs || fp;
+      const baseSt = this.getFontVisualStyle(refFontState.fontKey || 'auto', refFontState);
+      div.style.fontFamily = baseSt.cssFamily;
+      div.style.fontWeight = baseSt.cssWeight;
+      div.style.fontStyle = baseSt.cssStyle;
+      div.style.fontSize = `${((refFontState.pdfFontSize || 12) * viewportScale).toFixed(2)}px`;
+
+      if (!lr.length) {
+        div.appendChild(document.createElement('br'));
+      } else {
+        for (const run of lr) {
+          const span = document.createElement('span');
+          const fontContext =
+            refFontState.fontContexts?.[run.originalFontName] ||
+            fp.fontContexts?.[run.originalFontName] ||
+            refFontState;
+          const st = this.getFontVisualStyle(run.fontKey || 'auto', fontContext);
+          span.dataset.pdfSize = String(run.fontSize || refFontState.pdfFontSize || 12);
+          span.dataset.pdfColor = run.colorHex || refFontState.inkHex || '#141414';
+          span.dataset.pdfFont = run.fontKey || 'auto';
+          span.dataset.pdfOriginalFont = run.originalFontName || '';
+          span.style.fontFamily = st.cssFamily;
+          span.style.fontWeight = st.cssWeight;
+          span.style.fontStyle = st.cssStyle;
+          span.style.fontSize = `${((run.fontSize || refFontState.pdfFontSize || 12) * viewportScale).toFixed(2)}px`;
+          span.style.color = run.colorHex || refFontState.inkHex || '#141414';
+          span.style.verticalAlign = 'baseline';
+          span.textContent = run.text;
+          div.appendChild(span);
+        }
+      }
+
+      if (exactLs) {
+        const plain = lr.map((r) => r.text).join('');
+        div.style.wordSpacing = this.computeWordSpacingForLineText(exactLs, plain, viewportScale);
+      }
+      editorEl.appendChild(div);
+    }
+  }
+
+  syncFullPageStateFromDom(pushUndoIfChanged = true) {
+    const fp = this.fullPageState;
+    if (!fp?.editorEl) return;
+    const ctx = this.callbacks.getCurrentContext();
+    const scale = ctx?.viewport?.scale || 1;
+
+    const baseRun = this.getActiveBaseRun(this.pageBlocks[fp.activeLineIdx] || fp);
+    const extracted = extractLinesRunsFromBlockEditor(fp.editorEl, baseRun);
+    const prevSnapshot = fp.currentLinesRuns.map((lr) => lr.map((r) => ({ ...r })));
+    const changedFromPrev = !linesRunsEqual(extracted, prevSnapshot);
+
+    fp.currentLinesRuns = extracted;
+    const N = this.pageBlocks.length;
+    const M = extracted.length;
+
+    const domDivs = Array.from(fp.editorEl.children).filter(
+      (c) => c.tagName === 'DIV' || c.tagName === 'P'
+    );
+
+    // Detect earliest line where line count changed (Enter / line merge) or a line wrapped onto 2+ rows
+    let firstReflowIdx = Infinity;
+    if (M !== N) {
+      let topSame = 0;
+      while (
+        topSame < N &&
+        topSame < M &&
+        linesRunsEqual([extracted[topSame]], [this.pageBlocks[topSame].originalLinesRuns[0]])
+      ) {
+        const dEl = domDivs[topSame];
+        const expH = parseFloat(dEl?.dataset?.expectedH) || this.pageBlocks[topSame].origHeight || 16;
+        if (dEl && dEl.offsetHeight > expH * 1.55) break;
+        topSame++;
+      }
+      firstReflowIdx = topSame;
+    } else {
+      for (let i = 0; i < N; i++) {
+        const dEl = domDivs[i];
+        const expH = parseFloat(dEl?.dataset?.expectedH) || this.pageBlocks[i].origHeight || 16;
+        if (dEl && dEl.offsetHeight > expH * 1.55) {
+          firstReflowIdx = i;
+          break;
+        }
+      }
+    }
+
+    fp.hasStructuralReflow = firstReflowIdx < Infinity;
+    let modifiedCount = 0;
+
+    if (!fp.hasStructuralReflow && M === N) {
+      for (let i = 0; i < N; i++) {
+        const ls = this.pageBlocks[i];
+        ls.currentLinesRuns = [extracted[i]];
+        // Compare text & intentional style changes (ignoring unsampled default #141414 vs sampled inkHex)
+        const origRuns = ls.originalLinesRuns[0] || [];
+        const curRuns = extracted[i] || [];
+        let lineDiff = origRuns.length !== curRuns.length;
+        if (!lineDiff) {
+          for (let j = 0; j < origRuns.length; j++) {
+            const a = curRuns[j];
+            const b = origRuns[j];
+            const colorDiff =
+              Boolean(a._customColor) ||
+              (ls.metricsSampled && (a.colorHex || '').toLowerCase() !== (b.colorHex || '').toLowerCase());
+            if (
+              a.text !== b.text ||
+              Math.abs((a.fontSize || 12) - (b.fontSize || 12)) >= 0.05 ||
+              (a.fontKey || 'auto') !== (b.fontKey || 'auto') ||
+              colorDiff
+            ) {
+              lineDiff = true;
+              break;
+            }
+          }
+        }
+        ls.modified = lineDiff;
+        const dEl = domDivs[i];
+        if (lineDiff) {
+          modifiedCount++;
+          const wasSampled = ls.metricsSampled;
+          this.ensureBlockMetricsSampled(ls);
+          if (!wasSampled && dEl) {
+            for (const sp of dEl.querySelectorAll('span[data-pdf-size]')) {
+              if (!sp.dataset.customColor) {
+                sp.dataset.pdfColor = ls.inkHex;
+                sp.style.color = ls.inkHex;
+              }
+            }
+          }
+          if (dEl) {
+            dEl.classList.add('is-line-modified');
+            dEl.classList.remove('is-reflowed-below');
+            dEl.style.backgroundColor = ls.bgHex || '#ffffff';
+            const plain = curRuns.map((r) => r.text).join('');
+            dEl.style.wordSpacing = this.computeWordSpacingForLineText(ls, plain, scale);
+          }
+          if (ls.ghostEl) {
+            ls.ghostEl.style.backgroundColor = ls.bgHex || '#ffffff';
+            ls.ghostEl.hidden = false;
+          }
+        } else {
+          if (dEl) {
+            dEl.classList.remove('is-line-modified', 'is-reflowed-below');
+            dEl.style.backgroundColor = 'transparent';
+            dEl.style.wordSpacing = this.computeWordSpacingForLineText(ls, ls.origLines[0]?.text || '', scale);
+          }
+          if (ls.ghostEl) ls.ghostEl.hidden = true;
+        }
+      }
+    } else {
+      // Structural multi-line edit (Enter / merged lines / wrapped paragraph expansion):
+      // Keep lines 0 .. firstReflowIdx - 1 100% transparent original PDF; display reflowed lower lines cleanly!
+      const safeTop = Math.min(firstReflowIdx, N, M);
+      for (let i = 0; i < safeTop; i++) {
+        const ls = this.pageBlocks[i];
+        ls.currentLinesRuns = [extracted[i]];
+        ls.modified = false;
+        const dEl = domDivs[i];
+        if (dEl) {
+          dEl.classList.remove('is-line-modified', 'is-reflowed-below');
+          dEl.style.backgroundColor = 'transparent';
+        }
+        if (ls.ghostEl) ls.ghostEl.hidden = true;
+      }
+
+      const refLs = this.pageBlocks[Math.min(safeTop, Math.max(0, N - 1))];
+      if (refLs) this.ensureBlockMetricsSampled(refLs);
+      const fallbackBg = refLs?.bgHex || '#ffffff';
+      const fallbackInk = refLs?.inkHex || '#141414';
+
+      for (let k = safeTop; k < N; k++) {
+        const ls = this.pageBlocks[k];
+        this.ensureBlockMetricsSampled(ls);
+        ls.modified = true;
+        if (ls.ghostEl) {
+          ls.ghostEl.style.backgroundColor = ls.bgHex || fallbackBg;
+          ls.ghostEl.hidden = false;
+        }
+      }
+
+      for (let d = safeTop; d < domDivs.length; d++) {
+        const dEl = domDivs[d];
+        dEl.classList.remove('is-line-modified');
+        dEl.classList.add('is-reflowed-below');
+        dEl.style.backgroundColor = fallbackBg;
+        dEl.style.wordSpacing = '0px';
+        if (!dEl.style.marginLeft && refLs) {
+          dEl.style.marginLeft = `${(refLs.origLeft || 40).toFixed(2)}px`;
+          dEl.style.width = `${Math.max(60, refLs.colWidthCss || fp.pageWidthCss - 80).toFixed(1)}px`;
+          dEl.style.lineHeight = `${Math.max(14, refLs.lineStepCss || 18).toFixed(2)}px`;
+          dEl.style.marginTop = '2px';
+        }
+        for (const sp of dEl.querySelectorAll('span')) {
+          if (!sp.style.color || sp.style.color === 'rgb(20, 20, 20)') {
+            sp.style.color = fallbackInk;
+          }
+        }
+      }
+
+      const nonEmptyNew = extracted.some((lr) => lr.some((r) => r.text.trim().length > 0));
+      modifiedCount = N > 0 ? Math.max(1, Math.abs(M - N) + (N - safeTop)) : nonEmptyNew ? 1 : 0;
+    }
+
+    const wasModified = fp.modified;
+    fp.modified = modifiedCount > 0;
+    fp.modifiedLineCount = modifiedCount;
+
+    if (pushUndoIfChanged && changedFromPrev && (!wasModified ? fp.modified : true)) {
+      const lastUndo = this.undoStack[this.undoStack.length - 1];
+      const now = Date.now();
+      if (!lastUndo || lastUndo.type !== 'fullpage-edit' || now - (lastUndo.ts || 0) > 900) {
+        this.undoStack.push({
+          type: 'fullpage-edit',
+          blockId: fp.id,
+          prevLinesRuns: prevSnapshot,
+          ts: now,
+        });
+      }
+    }
+
+    this.updateBadge();
   }
 
   /**
@@ -2649,20 +3200,55 @@ export class PdfDirectEditor {
   warmUpAutoMatchedPageFonts() {
     const refreshBlockFontDom = (blk) => {
       const owner = blk.ownerBlock || blk;
-      if (!owner?.editorEl || !this.active) return;
-      const st = this.getFontVisualStyle(owner.fontKey || 'auto', owner);
-      owner.editorEl.style.fontFamily = st.cssFamily;
-      owner.editorEl.style.fontWeight = st.cssWeight;
-      owner.editorEl.style.fontStyle = st.cssStyle;
-      for (const span of owner.editorEl.querySelectorAll('span[data-pdf-font="auto"]')) {
-        const runCtx = owner.fontContexts?.[span.dataset.pdfOriginalFont] || owner;
-        const runStyle = this.getFontVisualStyle('auto', runCtx);
-        span.style.fontFamily = runStyle.cssFamily;
-        span.style.fontWeight = runStyle.cssWeight;
-        span.style.fontStyle = runStyle.cssStyle;
-      }
+      if (!this.active) return;
       const curCtx = this.callbacks.getCurrentContext();
-      this.syncBlockLiveWordSpacing(owner, curCtx?.viewport?.scale || 1);
+      const scale = curCtx?.viewport?.scale || 1;
+
+      if (owner?.editorEl) {
+        const st = this.getFontVisualStyle(owner.fontKey || 'auto', owner);
+        owner.editorEl.style.fontFamily = st.cssFamily;
+        owner.editorEl.style.fontWeight = st.cssWeight;
+        owner.editorEl.style.fontStyle = st.cssStyle;
+        for (const span of owner.editorEl.querySelectorAll('span[data-pdf-font="auto"]')) {
+          const runCtx = owner.fontContexts?.[span.dataset.pdfOriginalFont] || owner;
+          const runStyle = this.getFontVisualStyle('auto', runCtx);
+          span.style.fontFamily = runStyle.cssFamily;
+          span.style.fontWeight = runStyle.cssWeight;
+          span.style.fontStyle = runStyle.cssStyle;
+        }
+        this.syncBlockLiveWordSpacing(owner, scale);
+      }
+
+      // Also refresh corresponding line inside whole-page editor when active!
+      if (this.fullPageState?.editorEl && owner) {
+        const lineIdx = this.pageBlocks.indexOf(owner);
+        if (lineIdx !== -1) {
+          const lineDiv = this.fullPageState.editorEl.querySelector(
+            `.pdf-fullpage-line[data-orig-idx="${lineIdx}"]`
+          );
+          if (lineDiv) {
+            const st = this.getFontVisualStyle(owner.fontKey || 'auto', owner);
+            lineDiv.style.fontFamily = st.cssFamily;
+            lineDiv.style.fontWeight = st.cssWeight;
+            lineDiv.style.fontStyle = st.cssStyle;
+            for (const span of lineDiv.querySelectorAll('span[data-pdf-font="auto"]')) {
+              const runCtx = owner.fontContexts?.[span.dataset.pdfOriginalFont] || owner;
+              const runStyle = this.getFontVisualStyle('auto', runCtx);
+              span.style.fontFamily = runStyle.cssFamily;
+              span.style.fontWeight = runStyle.cssWeight;
+              span.style.fontStyle = runStyle.cssStyle;
+            }
+            if (!this.fullPageState.hasStructuralReflow) {
+              const curText = (owner.currentLinesRuns?.[0] || []).map((r) => r.text).join('');
+              lineDiv.style.wordSpacing = this.computeWordSpacingForLineText(
+                owner,
+                curText || owner.origLines?.[0]?.text || '',
+                scale
+              );
+            }
+          }
+        }
+      }
     };
 
     // Layer A: Extract the book's OWN embedded fonts + true /FontDescriptor /Flags from the current PDF page
@@ -2872,8 +3458,10 @@ export class PdfDirectEditor {
       this.syncBlockStateFromDom(state, true);
     });
     editor.addEventListener('mouseup', () => this.captureEditorSelection());
-    editor.addEventListener('keyup', () => {
-      this.syncBlockStateFromDom(state, true);
+    editor.addEventListener('keyup', (e) => {
+      if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Shift', 'Control', 'Alt', 'Meta', 'Escape'].includes(e.key)) {
+        this.syncBlockStateFromDom(state, true);
+      }
       this.captureEditorSelection();
     });
     editor.addEventListener('beforeinput', (e) => {
@@ -3386,14 +3974,27 @@ export class PdfDirectEditor {
    * directly into the real .pdf binary in one atomic save!
    */
   async saveToPdf() {
-    // Flush any live DOM edits on currently focused block
-    if (this.activeBlockState) {
+    // Flush any live DOM edits on currently focused block or full-page editor
+    if (this.tool === 'edit-page' && this.fullPageState) {
+      this.syncFullPageStateFromDom(false);
+    } else if (this.activeBlockState) {
       this.syncBlockStateFromDom(this.activeBlockState, false);
     }
 
-    const changedBlocks = this.pageBlocks.filter((b) => b.modified || b.moved);
+    const useFullPageStructural =
+      this.tool === 'edit-page' &&
+      Boolean(this.fullPageState?.modified) &&
+      (this.fullPageState.hasStructuralReflow ||
+        this.fullPageState.currentLinesRuns.length !== this.pageBlocks.length);
+
+    const changedBlocks = useFullPageStructural
+      ? []
+      : this.pageBlocks.filter((b) => b.modified || b.moved);
     const validAdded = this.addedBlocks.filter((a) => a.modified);
-    const totalChanges = changedBlocks.length + validAdded.length + this.movedRegions.length;
+    const totalChanges =
+      (useFullPageStructural ? this.fullPageState.modifiedLineCount || 1 : changedBlocks.length) +
+      validAdded.length +
+      this.movedRegions.length;
 
     if (!totalChanges) {
       this.callbacks.notify('Nuk ke bërë ende ndryshime në këtë faqe.', 'info');
@@ -3480,8 +4081,23 @@ export class PdfDirectEditor {
         });
       }
 
-      // PASS 3: Apply surgical letter/word diff patches for in-place edits, or full word-wrapped drawing for moved/added/restyled blocks!
+      // PASS 3: Apply surgical letter/word diff patches for in-place edits, whole-page structural reflow if lines were added/merged, or full word-wrapped drawing!
       const pdfPageSize = pdfPage.getSize();
+      if (useFullPageStructural) {
+        await this.saveFullPageStructuralReflow({
+          ctx,
+          pdfLibDoc,
+          pdfPage,
+          PDFLib,
+          vp,
+          offX,
+          offY,
+          pdfPageSize,
+          fontCache,
+          pageFontsCache,
+          appliedPatchesForIndex,
+        });
+      }
       const allBlocksToDraw = [...changedBlocks, ...validAdded];
       for (const blk of allBlocksToDraw) {
         const origTextFull = blk.isAdded ? '' : blk.origLines.map((l) => l.text).join('\n');
@@ -4381,6 +4997,335 @@ export class PdfDirectEditor {
       console.warn('Surgical line save fallback to standard line draw:', surgErr);
       return false;
     }
+  }
+
+  /**
+   * Save structural multi-line changes from "Edito krejt faqen" (when user inserted lines with Enter,
+   * merged/deleted lines across paragraphs, or expanded a line onto multiple wrapped rows).
+   * Preserves untouched lines above (and below, when slot fits!) as 100% original PDF vector glyphs!
+   */
+  async saveFullPageStructuralReflow({
+    pdfLibDoc,
+    pdfPage,
+    PDFLib,
+    vp,
+    offX,
+    offY,
+    pdfPageSize,
+    fontCache,
+    pageFontsCache,
+    appliedPatchesForIndex,
+  }) {
+    const fp = this.fullPageState;
+    if (!fp) return;
+    const N = this.pageBlocks.length;
+    const D = fp.currentLinesRuns || [];
+    const M = D.length;
+
+    const origFull = this.pageBlocks.map((b) => b.origLines[0]?.text || '').join('\n');
+    const newFull = D.map((lr) => lr.map((r) => r.text).join('')).join('\n');
+    appliedPatchesForIndex.push({
+      type: N > 0 ? 'replace' : 'add',
+      originalText: origFull,
+      text: newFull,
+    });
+
+    const domDivs = fp.editorEl
+      ? Array.from(fp.editorEl.children).filter((c) => c.tagName === 'DIV' || c.tagName === 'P')
+      : [];
+    const isDomWrapped = (idx) => {
+      const dEl = domDivs[idx];
+      if (!dEl) return false;
+      const expH = parseFloat(dEl.dataset?.expectedH) || this.pageBlocks[idx]?.origHeight || 16;
+      return dEl.offsetHeight > expH * 1.55;
+    };
+
+    const lineMatchesOrig = (domIdx, origIdx) => {
+      const ls = this.pageBlocks[origIdx];
+      if (!ls) return false;
+      const origRuns = ls.originalLinesRuns[0] || [];
+      const curRuns = D[domIdx] || [];
+      if (origRuns.length !== curRuns.length) return false;
+      for (let j = 0; j < origRuns.length; j++) {
+        const a = curRuns[j];
+        const b = origRuns[j];
+        if (
+          a.text !== b.text ||
+          Math.abs((a.fontSize || 12) - (b.fontSize || 12)) >= 0.05 ||
+          (a.fontKey || 'auto') !== (b.fontKey || 'auto') ||
+          Boolean(a._customColor)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    let topSame = 0;
+    while (topSame < N && topSame < M && lineMatchesOrig(topSame, topSame) && !isDomWrapped(topSame)) {
+      topSame++;
+    }
+
+    let botSame = 0;
+    while (
+      botSame < N - topSame &&
+      botSame < M - topSame &&
+      lineMatchesOrig(M - 1 - botSame, N - 1 - botSame) &&
+      !isDomWrapped(M - 1 - botSame)
+    ) {
+      botSame++;
+    }
+
+    const wrapDomLine = async (domIdx) => {
+      const paraRuns = D[domIdx] || [];
+      const paraPlain = paraRuns.map((r) => r.text).join('');
+      const refBlock =
+        (N > 0 ? this.pageBlocks[Math.min(domIdx, N - 1)] : null) || {
+          origLeft: 42,
+          origTop: 48,
+          colWidthCss: Math.max(120, (fp.pageWidthCss || vp.width) - 84),
+          lineStepCss: 18,
+          pdfFontSize: this.selectedFontSize || 12,
+          originalFontSize: this.selectedFontSize || 12,
+          originalInkHex: '#141414',
+          bgHex: '#ffffff',
+          fontProfile: { fontKey: 'sans', isSerif: false, isBold: false, isItalic: false, isMono: false },
+          detectedFontKey: 'sans',
+          horizScale: 1,
+          origLines: [{ left: 42, baselineY: 60, pdfFontSize: 12, text: '', originalWidthPdf: 200 }],
+        };
+      if (N > 0) this.ensureBlockMetricsSampled(refBlock);
+
+      const leftCss = domIdx < N ? this.pageBlocks[domIdx].origLeft : refBlock.origLeft;
+      const isCentered = domIdx < N ? Boolean(this.pageBlocks[domIdx].isCentered) : false;
+      const [bodyTx] = vp.convertToPdfPoint(leftCss + offX, (refBlock.origLines?.[0]?.baselineY || 60) + offY);
+      const colWidthPdf = (refBlock.colWidthCss || 300) / vp.scale;
+      const maxWidthPdf = isCentered
+        ? Math.max(40, Math.min(colWidthPdf, pdfPageSize.width - 24))
+        : Math.max(40, Math.min(colWidthPdf, pdfPageSize.width - bodyTx - 12));
+
+      if (!paraPlain.trim().length) {
+        return [{ segs: [], leftCss, isCentered, refBlock }];
+      }
+
+      const matchedOrig = refBlock.origLines?.[0];
+      const resolvedRuns = [];
+      for (const run of paraRuns) {
+        const runText = String(run.text || '');
+        if (!runText.length) continue;
+        const runSize = Math.max(5, Math.min(72, Number(run.fontSize) || refBlock.pdfFontSize || 12));
+        const runFontKey = run.fontKey || 'auto';
+        const runInkHex =
+          run._customColor && run.colorHex
+            ? run.colorHex
+            : refBlock.originalInkHex || run.colorHex || '#141414';
+        const originalRun =
+          refBlock.fontContexts?.[run.originalFontName] || fp.fontContexts?.[run.originalFontName];
+        const runPatchCtx = {
+          fontKey: runFontKey,
+          pdfFontSize: runSize,
+          originalFontSize: originalRun?.pdfFontSize || matchedOrig?.pdfFontSize || refBlock.pdfFontSize,
+          originalText: originalRun?.originalText || matchedOrig?.text || '',
+          originalWidthPdf: originalRun?.originalWidthPdf || matchedOrig?.originalWidthPdf || 0,
+          visualAscentPdf: refBlock.visualAscentPdf || 0,
+          horizScale: matchedOrig?.horizScale || refBlock.horizScale || 1,
+          hasMixedOrigSizes: (matchedOrig?.itemRuns?.length || 0) > 1,
+          pdfJsFontName: run.originalFontName || matchedOrig?.pdfJsFontName || refBlock.pdfJsFontName || '',
+          fontProfile: originalRun?.fontProfile || matchedOrig?.fontProfile || refBlock.fontProfile,
+          detectedFontKey: matchedOrig?.fontKey || refBlock.detectedFontKey || 'sans',
+        };
+        const { font, calibratedSize } = await this.resolveBestPdfFontForPatch(
+          pdfLibDoc,
+          pdfPage,
+          PDFLib,
+          runPatchCtx,
+          runText,
+          fontCache,
+          pageFontsCache
+        );
+        const canDrawDirect = fontSupportsAllGlyphs(font, runText);
+        resolvedRuns.push({
+          text: runText,
+          runSize,
+          runFontKey,
+          runInkHex,
+          runPatchCtx,
+          font,
+          calibratedSize,
+          canDrawDirect,
+        });
+      }
+
+      const measureTok = (tok, rr) => {
+        if (!tok) return 0;
+        if (rr.canDrawDirect) {
+          try {
+            return rr.font.widthOfTextAtSize(tok, rr.calibratedSize);
+          } catch {
+            // fallback
+          }
+        }
+        return tok.length * rr.calibratedSize * 0.55;
+      };
+
+      const outLines = [];
+      let cur = [];
+      let curW = 0;
+      const pushTok = (tok, rr) => {
+        const w = measureTok(tok, rr);
+        const last = cur[cur.length - 1];
+        if (
+          last &&
+          last.font === rr.font &&
+          last.calibratedSize === rr.calibratedSize &&
+          last.runInkHex === rr.runInkHex &&
+          last.canDrawDirect === rr.canDrawDirect
+        ) {
+          last.text += tok;
+          last.width += w;
+        } else {
+          cur.push({ ...rr, text: tok, width: w });
+        }
+        curW += w;
+      };
+
+      for (const rr of resolvedRuns) {
+        const tokens = rr.text.match(/\s+|\S+/g) || [];
+        for (const tok of tokens) {
+          const isSp = /^\s+$/.test(tok);
+          if (isSp && cur.length === 0) continue;
+          const w = measureTok(tok, rr);
+          if (!isSp && cur.length > 0 && curW + w > maxWidthPdf + 1.5) {
+            const tail = cur[cur.length - 1];
+            if (tail && /\s+$/.test(tail.text)) {
+              tail.text = tail.text.replace(/\s+$/, '');
+              tail.width = measureTok(tail.text, tail);
+              if (!tail.text) cur.pop();
+            }
+            outLines.push({ segs: cur, leftCss, isCentered, refBlock });
+            cur = [];
+            curW = 0;
+          }
+          pushTok(tok, rr);
+        }
+      }
+      if (cur.length) {
+        const tail = cur[cur.length - 1];
+        if (tail && /\s+$/.test(tail.text)) {
+          tail.text = tail.text.replace(/\s+$/, '');
+          tail.width = measureTok(tail.text, tail);
+          if (!tail.text) cur.pop();
+        }
+        if (cur.length) outLines.push({ segs: cur, leftCss, isCentered, refBlock });
+      }
+      return outLines.length ? outLines : [{ segs: [], leftCss, isCentered, refBlock }];
+    };
+
+    const whiteOutOrigRange = (startOrig, endOrigExclusive) => {
+      for (let i = startOrig; i < endOrigExclusive; i++) {
+        const ls = this.pageBlocks[i];
+        if (!ls) continue;
+        this.ensureBlockMetricsSampled(ls);
+        const bg = hexToRgb01(ls.bgHex || '#ffffff');
+        for (const ln of ls.origLines) {
+          const [x1, yTop] = vp.convertToPdfPoint(ln.left + offX, ln.top + offY);
+          const [x2, yBot] = vp.convertToPdfPoint(ln.left + ln.width + offX, ln.top + ln.height + offY);
+          pdfPage.drawRectangle({
+            x: Math.min(x1, x2) - 1.6,
+            y: Math.min(yTop, yBot) - 1.0,
+            width: Math.abs(x2 - x1) + 3.2,
+            height: Math.abs(yTop - yBot) + 2.0,
+            color: PDFLib.rgb(bg.r, bg.g, bg.b),
+          });
+        }
+      }
+    };
+
+    const drawVisualLinesAt = async (vLines, startOrigIdx) => {
+      const refStepCss =
+        this.pageBlocks[Math.min(startOrigIdx, Math.max(0, N - 1))]?.lineStepCss || 18;
+      let prevBaseCss =
+        startOrigIdx > 0 && this.pageBlocks[startOrigIdx - 1]?.origLines?.[0]
+          ? this.pageBlocks[startOrigIdx - 1].origLines[0].baselineY
+          : 44;
+
+      for (let v = 0; v < vLines.length; v++) {
+        const vl = vLines[v];
+        const slotBlock = startOrigIdx + v < N ? this.pageBlocks[startOrigIdx + v] : null;
+        const slotBase = slotBlock?.origLines?.[0]?.baselineY;
+        const cssBaselineY =
+          slotBase && slotBase > prevBaseCss + 4
+            ? slotBase
+            : v === 0 && slotBase
+              ? slotBase
+              : prevBaseCss + refStepCss;
+        prevBaseCss = cssBaselineY;
+
+        if (!vl.segs || !vl.segs.length) continue;
+        const [tx, ty] = vp.convertToPdfPoint(vl.leftCss + offX, cssBaselineY + offY);
+        const [centerPdfX] = vp.convertToPdfPoint(
+          (vl.refBlock.origLeft + (vl.refBlock.origWidth || 120) / 2) + offX,
+          cssBaselineY + offY
+        );
+        const totalW = vl.segs.reduce((s, seg) => s + (seg.width || 0), 0);
+        let cursorX = vl.isCentered ? Math.max(12, centerPdfX - totalW / 2) : tx;
+
+        for (const seg of vl.segs) {
+          if (!seg.text) continue;
+          if (seg.canDrawDirect && fontSupportsAllGlyphs(seg.font, seg.text)) {
+            const c = hexToRgb01(seg.runInkHex);
+            pdfPage.drawText(seg.text, {
+              x: cursorX,
+              y: ty,
+              size: seg.calibratedSize,
+              font: seg.font,
+              color: PDFLib.rgb(c.r, c.g, c.b),
+            });
+            cursorX += seg.font.widthOfTextAtSize(seg.text, seg.calibratedSize);
+          } else {
+            const st = this.getFontVisualStyle(seg.runFontKey, seg.runPatchCtx);
+            const fallback = await renderTextFallbackPng(
+              seg.text,
+              seg.runSize,
+              st.cssFamily,
+              st.cssWeight,
+              st.cssStyle,
+              seg.runInkHex
+            );
+            const pngImg = await pdfLibDoc.embedPng(fallback.pngBytes);
+            const padPt = 4 / 3;
+            pdfPage.drawImage(pngImg, {
+              x: cursorX - padPt,
+              y: ty - fallback.pdfDescent,
+              width: fallback.pdfWidth,
+              height: fallback.pdfHeight,
+            });
+            cursorX += Math.max(0, fallback.pdfWidth - padPt * 2);
+          }
+        }
+      }
+    };
+
+    // Check if changed middle fits inside [topSame .. N - botSame) without pushing bottom lines!
+    if (N > 0 && botSame > 0) {
+      const midVisual = [];
+      for (let d = topSame; d < M - botSame; d++) {
+        midVisual.push(...(await wrapDomLine(d)));
+      }
+      if (midVisual.length <= N - botSame - topSame) {
+        whiteOutOrigRange(topSame, N - botSame);
+        await drawVisualLinesAt(midVisual, topSame);
+        return;
+      }
+    }
+
+    // Otherwise flow cleanly from topSame downward while keeping lines 0 .. topSame - 1 100% original PDF!
+    const tailVisual = [];
+    for (let d = topSame; d < M; d++) {
+      tailVisual.push(...(await wrapDomLine(d)));
+    }
+    if (N > 0) whiteOutOrigRange(topSame, N);
+    await drawVisualLinesAt(tailVisual, topSame);
   }
 
   async downloadCurrentPdf() {

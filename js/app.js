@@ -12,9 +12,9 @@
 
 import { storage } from './storage.js?v=61';
 import { isBookDeleted } from './notes-sync.js?v=61';
-import { APP_VERSION } from './app-version.js?v=61';
-import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=61';
-import { GitHubDatabase } from './github-db.js?v=61';
+import { APP_VERSION } from './app-version.js?v=62';
+import { processPdfFile, inspectPdfForNaming, loadPdfDocument } from './pdf-engine.js?v=62';
+import { GitHubDatabase } from './github-db.js?v=62';
 import {
   searchAllBooks,
   escapeHtml,
@@ -22,7 +22,7 @@ import {
   isVoiceSearchSupported,
   startVoiceSearch,
 } from './search-engine.js?v=25';
-import { BookReader } from './reader.js?v=61';
+import { BookReader } from './reader.js?v=62';
 import {
   buildBookSummaryPdfBytes,
   exportBookNotesToPdf,

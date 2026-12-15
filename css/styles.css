@@ -3541,6 +3541,71 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
    V7 Enhancements: Direct-on-PDF Visual Editor Overlay & Toolbar
    ========================================================================== */
 
+.pdf-edit-chooser {
+  padding: 10px 14px;
+  background: var(--surface);
+  border-bottom: 1.5px solid var(--accent);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+  flex-shrink: 0;
+  z-index: 28;
+}
+
+.pdf-edit-chooser-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 0.86rem;
+  color: var(--text);
+}
+
+.pdf-edit-chooser-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+}
+
+.pdf-edit-choice-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1.5px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, transform 0.1s;
+}
+
+.pdf-edit-choice-btn:hover,
+.pdf-edit-choice-btn:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  outline: none;
+}
+
+.pdf-edit-choice-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pdf-edit-choice-btn small {
+  font-size: 0.74rem;
+  line-height: 1.3;
+  color: var(--text-muted);
+}
+
+.pdf-edit-mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
 .pdf-edit-toolbar {
   display: flex;
   align-items: center;
@@ -3716,6 +3781,42 @@ mark.user-hl-blue { background: rgba(147, 197, 253, 0.55); }
 
 .pdf-block-wrap:not(.is-modified) .pdf-block-editor ::selection,
 .pdf-block-wrap:not(.is-modified) .pdf-block-editor::selection {
+  background: rgba(200, 90, 50, 0.26);
+  color: transparent;
+}
+
+/* Whole-Page Unified PDF Editor: 0 visual change on click; only lines actually edited become opaque! */
+.pdf-fullpage-editor {
+  position: absolute;
+  inset: 0;
+  z-index: 14;
+  outline: none;
+  caret-color: var(--accent);
+  cursor: text;
+  background: transparent;
+  overflow: visible;
+}
+
+.pdf-fullpage-line {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
+.pdf-fullpage-line.is-centered {
+  text-align: center;
+}
+
+.pdf-fullpage-line:not(.is-line-modified):not(.is-reflowed-below),
+.pdf-fullpage-line:not(.is-line-modified):not(.is-reflowed-below) span {
+  color: transparent !important;
+  background: transparent !important;
+}
+
+.pdf-fullpage-line:not(.is-line-modified):not(.is-reflowed-below) ::selection,
+.pdf-fullpage-line:not(.is-line-modified):not(.is-reflowed-below)::selection {
   background: rgba(200, 90, 50, 0.26);
   color: transparent;
 }

@@ -19,7 +19,7 @@ import {
   renderPdfTextLayer,
   filterOccludedTextContent,
   reconstructPageText,
-} from './pdf-engine.js?v=61';
+} from './pdf-engine.js?v=62';
 import {
   searchInBook,
   highlightPageTextHtml,
@@ -40,7 +40,7 @@ import {
   coalesceContinuousHighlights,
   cleanContinuousQuoteText,
 } from './reader-extras.js?v=61';
-import { PdfDirectEditor } from './pdf-direct-editor.js?v=61';
+import { PdfDirectEditor } from './pdf-direct-editor.js?v=62';
 import {
   mergeMarkerFragments,
   orderPdfWordBoxes,
@@ -418,6 +418,14 @@ export class BookReader {
         } catch {
           // keep patched text fallback
         }
+      },
+      onModeChosen: (chosenTool) => {
+        if (!this.book || this.mode !== 'pdf' || !this.pdfDoc) return;
+        if (this.highlightPenActive) this.toggleHighlightPen(false);
+        if (this.immersive) this.setImmersive(false);
+        if (this.scrollMode) this.toggleScrollMode();
+        this.el.editTextBtn?.classList.add('active');
+        this.pdfDirectEditor.open(chosenTool);
       },
       onExit: () => {
         this.el.editTextBtn?.classList.remove('active');
@@ -1037,8 +1045,17 @@ export class BookReader {
 
       if (e.key === 'Escape') {
         if (!this.el.noteModal.hidden) { this.el.noteModal.hidden = true; return; }
+        if (this.pdfDirectEditor?.isChooserOpen?.()) {
+          this.pdfDirectEditor.hideStartChooser();
+          this.el.editTextBtn?.classList.remove('active');
+          return;
+        }
         if (this.guardPdfEdits()) return;
-        if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
+        if (this.pdfDirectEditor?.isChooserOpen?.()) {
+      this.pdfDirectEditor.hideStartChooser();
+      this.el.editTextBtn?.classList.remove('active');
+    }
+    if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
         else if (this.isEditingPage) this.exitPageEditMode();
         else if (this.immersive) this.setImmersive(false);
         else if (!this.el.thumbsOverlay.hidden) this.el.thumbsOverlay.hidden = true;
@@ -1329,6 +1346,10 @@ export class BookReader {
     const settings = this.callbacks.getSettings();
 
     this.tts.stop(true);
+    if (this.pdfDirectEditor?.isChooserOpen?.()) {
+      this.pdfDirectEditor.hideStartChooser();
+      this.el.editTextBtn?.classList.remove('active');
+    }
     if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
     if (this.highlightPenActive) this.toggleHighlightPen(false);
     if (this.isEditingPage) this.exitPageEditMode();
@@ -1459,6 +1480,10 @@ export class BookReader {
     if (this.guardPdfEdits()) return false;
     this.hideMarkerSelectionPreview();
     this.closeNotesPreviewModal();
+    if (this.pdfDirectEditor?.isChooserOpen?.()) {
+      this.pdfDirectEditor.hideStartChooser();
+      this.el.editTextBtn?.classList.remove('active');
+    }
     if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
     if (this.highlightPenActive) this.toggleHighlightPen(false);
     if (this.isEditingPage) this.exitPageEditMode();
@@ -1587,7 +1612,11 @@ export class BookReader {
     }
 
     if (next) {
-      if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
+      if (this.pdfDirectEditor?.isChooserOpen?.()) {
+      this.pdfDirectEditor.hideStartChooser();
+      this.el.editTextBtn?.classList.remove('active');
+    }
+    if (this.pdfDirectEditor?.active) this.pdfDirectEditor.close();
       if (this.immersive) this.setImmersive(false);
       if (this.scrollMode) this.toggleScrollMode();
       window.getSelection()?.removeAllRanges();
@@ -3390,19 +3419,22 @@ export class BookReader {
     });
   }
 
-  // --- Inline Page Text Editor OR Direct-on-PDF Editor ---
+  // --- Inline Page Text Editor OR Direct-on-PDF Editor (user chooses mode on click!) ---
   togglePageEditMode() {
     if (this.guardPdfEdits()) return;
     if (!this.book) return;
     if (this.mode === 'pdf' && this.pdfDoc) {
       if (this.pdfDirectEditor.active) {
         this.pdfDirectEditor.close();
+      } else if (this.pdfDirectEditor.isChooserOpen()) {
+        this.pdfDirectEditor.hideStartChooser();
+        this.el.editTextBtn?.classList.remove('active');
       } else {
         if (this.highlightPenActive) this.toggleHighlightPen(false);
         if (this.immersive) this.setImmersive(false);
         if (this.scrollMode) this.toggleScrollMode();
-        this.el.editTextBtn?.classList.add('active');
-        this.pdfDirectEditor.open();
+        const opened = this.pdfDirectEditor.toggleStartChooser();
+        this.el.editTextBtn?.classList.toggle('active', opened);
       }
       return;
     }
@@ -3583,6 +3615,10 @@ export class BookReader {
     if (this.guardPdfEdits()) { this.updatePageUi(); return false; }
     if (!this.book) return;
     if (this.isEditingPage) this.exitPageEditMode();
+    if (this.pdfDirectEditor?.isChooserOpen?.()) {
+      this.pdfDirectEditor.hideStartChooser();
+      this.el.editTextBtn?.classList.remove('active');
+    }
     if (this.pdfDirectEditor?.active) this.pdfDirectEditor.closeInlineInput(false);
     const clamped = Math.max(1, Math.min(pageNum, this.totalPages));
     const prevPage = this.currentPage;

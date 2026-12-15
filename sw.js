@@ -1,4 +1,4 @@
-const CACHE_NAME = 'libroteka-shell-v61';
+const CACHE_NAME = 'libroteka-shell-v62';
 const SHARED_CACHE_NAME = 'libroteka-shared-pdfs-v1';
 
 const APP_SHELL = [
